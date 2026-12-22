@@ -1,0 +1,13 @@
+[package]
+name = "ytm-tui"
+version = "0.2.0"
+edition = "2021"
+description = "A terminal music player with a YouTube Music backend"
+
+[dependencies]
+anyhow = "1"
+crossterm = "0.28"
+ratatui = "0.28"
+serde_json = "1"
+ureq = { version = "2.9", features = ["json"] }
+sha1 = "0.10"
