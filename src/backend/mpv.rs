@@ -51,6 +51,8 @@ pub struct MpvBackend {
     native: Option<Arc<Native>>,
     /// Set after a direct URL fails, so the retry goes through yt-dlp.
     skip_native: bool,
+    /// User-Agent last sent to mpv, so we don't re-set it on every load.
+    last_user_agent: Option<String>,
 }
 
 impl MpvBackend {
@@ -143,6 +145,7 @@ impl MpvBackend {
             used_prefetched: false,
             native: cookies.is_none().then(Native::start),
             skip_native: false,
+            last_user_agent: None,
         };
         backend.observe()?;
         Ok(backend)
@@ -194,7 +197,10 @@ impl PlaybackBackend for MpvBackend {
         } else {
             "libmpv"
         };
-        self.send(&json!({ "command": ["set_property", "user-agent", agent] }))?;
+        if self.last_user_agent.as_deref() != Some(agent) {
+            self.send(&json!({ "command": ["set_property", "user-agent", agent] }))?;
+            self.last_user_agent = Some(agent.to_string());
+        }
         self.send(&json!({ "command": ["loadfile", target, "replace"] }))?;
         // mpv is started paused so audio cannot begin before the UI knows a load
         // is in flight; unpause only after handing over the file.

@@ -38,8 +38,20 @@ pub struct DetailsReply {
     pub result: Result<TrackInfo, String>,
 }
 
+/// Radio suggestions following the `seed` video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioReply {
+    pub seed: String,
+    pub result: Result<Vec<Track>, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
+    Cover {
+        video_id: String,
+        url: Option<String>,
+    },
+    Radio(RadioReply),
     Search(SearchReply),
     Collections(CollectionsReply),
     Opened(OpenedReply),
@@ -51,6 +63,12 @@ enum Request {
     Collections { id: u64, query: String, filter: SearchFilter },
     Open { id: u64, collection: Collection },
     Details { video_id: String },
+    Radio { seed: String },
+    Cover {
+        video_id: String,
+        title: String,
+        artist: String,
+    },
 }
 
 pub struct ServiceWorker {
@@ -74,7 +92,14 @@ impl ServiceWorker {
                 // pending id). Details lookups are all kept.
                 let newest_search = batch
                     .iter()
-                    .rposition(|request| !matches!(request, Request::Details { .. }));
+                    .rposition(|request| {
+                        matches!(
+                            request,
+                            Request::Search { .. }
+                                | Request::Collections { .. }
+                                | Request::Open { .. }
+                        )
+                    });
                 for (index, request) in batch.into_iter().enumerate() {
                     let reply = match request {
                         Request::Search { id, query } => {
@@ -105,6 +130,19 @@ impl ServiceWorker {
                                 name: collection.name.clone(),
                                 result,
                             })
+                        }
+                        Request::Radio { seed } => {
+                            let result = service.radio(&seed).map_err(|error| error.to_string());
+                            Reply::Radio(RadioReply { seed, result })
+                        }
+                        Request::Cover {
+                            video_id,
+                            title,
+                            artist,
+                        } => {
+                            // A failed lookup just leaves the picture as it was.
+                            let url = service.cover(&title, &artist).ok().flatten();
+                            Reply::Cover { video_id, url }
                         }
                         Request::Details { video_id } => {
                             let result = service
@@ -162,6 +200,18 @@ impl ServiceWorker {
         self.send(Request::Details {
             video_id: video_id.into(),
         });
+    }
+
+    pub fn submit_cover(&mut self, track: &Track) {
+        self.send(Request::Cover {
+            video_id: track.source.video_id().to_string(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+        });
+    }
+
+    pub fn submit_radio(&mut self, seed: impl Into<String>) {
+        self.send(Request::Radio { seed: seed.into() });
     }
 
     fn send(&self, request: Request) {

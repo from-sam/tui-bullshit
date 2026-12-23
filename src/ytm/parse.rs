@@ -66,6 +66,7 @@ fn track_from_item(item: &Value) -> Option<(String, Track)> {
     );
     track.album = album;
     track.duration = duration;
+    track.art = cover_url(item.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"));
     Some((video_id, track))
 }
 
@@ -129,12 +130,22 @@ pub fn collection_tracks(response: &Value, collection: &Collection) -> Vec<Track
     let mut items = Vec::new();
     collect_items(response, &mut items);
 
+    // Album rows have no picture of their own, and their video ids can point at
+    // music videos, so every song takes the album page's cover.
+    let album_cover = match collection.kind {
+        CollectionKind::Album => header_cover(response),
+        CollectionKind::Artist => None,
+    };
+
     let mut seen = std::collections::HashSet::new();
     items
         .into_iter()
         .filter_map(|item| collection_track(item, collection))
         .filter(|(id, _)| seen.insert(id.clone()))
-        .map(|(_, track)| track)
+        .map(|(_, mut track)| {
+            track.art = album_cover.clone().or(track.art);
+            track
+        })
         .collect()
 }
 
@@ -161,6 +172,7 @@ fn collection_track(item: &Value, collection: &Collection) -> Option<(String, Tr
         CollectionKind::Artist => track.album = column(2),
     }
     track.duration = fixed_column_duration(item);
+    track.art = cover_url(item.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"));
     Some((video_id, track))
 }
 
@@ -218,6 +230,57 @@ pub fn track_details(response: &Value, video_id: &str) -> Option<TrackInfo> {
     let panel = panels
         .into_iter()
         .find(|panel| panel.get("videoId").and_then(Value::as_str) == Some(video_id))?;
+    Some(panel_info(panel))
+}
+
+/// The other entries of a watch queue response, in order.
+pub fn radio_tracks(response: &Value, seed: &str) -> Vec<Track> {
+    let mut panels = Vec::new();
+    collect_radio(response, &mut panels);
+    let mut seen = std::collections::HashSet::from([seed.to_string()]);
+    panels
+        .into_iter()
+        .filter_map(|panel| {
+            let id = panel.get("videoId")?.as_str()?;
+            if !seen.insert(id.to_string()) {
+                return None;
+            }
+            let info = panel_info(panel);
+            let mut track = Track::new(
+                info.title.clone()?,
+                UNKNOWN_ARTIST,
+                TrackSource::youtube_music(id),
+            );
+            track.apply(&info);
+            Some(track)
+        })
+        .collect()
+}
+
+/// Like [`collect_named`], but skips the `counterpart` (the video version of a
+/// song) that sits beside `primaryRenderer`, so songs are not listed twice.
+fn collect_radio<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(panel) = map.get("playlistPanelVideoRenderer") {
+                out.push(panel);
+            }
+            for (name, child) in map {
+                if name != "counterpart" {
+                    collect_radio(child, out);
+                }
+            }
+        }
+        Value::Array(list) => {
+            for child in list {
+                collect_radio(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn panel_info(panel: &Value) -> TrackInfo {
 
     let runs_text = |path: &str| -> Vec<String> {
         panel
@@ -244,7 +307,10 @@ pub fn track_details(response: &Value, video_id: &str) -> Option<TrackInfo> {
     }
     let mut segments = segments.into_iter().map(|segment| segment.trim().to_string());
     let artist = segments.next().filter(|text| !text.is_empty());
-    let album = segments.next().filter(|text| !text.is_empty());
+    // Videos list view and like counts where songs have an album.
+    let album = segments.next().filter(|text| {
+        !text.is_empty() && !text.ends_with(" views") && !text.ends_with(" likes")
+    });
     let year = segments
         .next()
         .filter(|text| text.len() == 4 && text.bytes().all(|byte| byte.is_ascii_digit()));
@@ -252,13 +318,78 @@ pub fn track_details(response: &Value, video_id: &str) -> Option<TrackInfo> {
         .first()
         .and_then(|text| parse_duration(text));
 
-    Some(TrackInfo {
+    TrackInfo {
+        art: cover_url(panel.pointer("/thumbnail/thumbnails")),
         title,
         artist,
         album,
         year,
         duration,
+    }
+}
+
+/// True for a picture of a video rather than a release's cover.
+pub fn is_video_thumbnail(url: &str) -> bool {
+    url.contains("i.ytimg.com")
+}
+
+/// Lower-case letters and digits, without `(Official Video)` style asides.
+fn plain(text: &str) -> String {
+    let mut depth = 0u32;
+    let mut out = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && c.is_alphanumeric() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The cover of the result that is the same song. Both title and artist must
+/// agree: no picture change is better than another song's cover.
+pub fn matching_cover(results: &[Track], title: &str, artist: &str) -> Option<String> {
+    let title = plain(title);
+    // Video uploads are often titled `Artist - Song`, under a channel's name.
+    let artist = plain(artist.split([',', '&']).next().unwrap_or_default());
+    results.iter().find_map(|track| {
+        let song = plain(&track.title);
+        let by = plain(track.artist.split([',', '&']).next().unwrap_or_default());
+        if song.is_empty() || by.is_empty() {
+            return None;
+        }
+        let same_artist = title == song && artist.contains(&by);
+        let named_in_title = title == format!("{by}{song}");
+        let art = track.art.as_ref()?;
+        ((same_artist || named_in_title) && !is_video_thumbnail(art)).then(|| art.clone())
     })
+}
+
+/// The cover shown at the top of an album page.
+fn header_cover(response: &Value) -> Option<String> {
+    ["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"]
+        .iter()
+        .find_map(|name| {
+            let mut headers = Vec::new();
+            collect_named(response, name, &mut headers);
+            let mut lists = Vec::new();
+            // Only `thumbnail`: the header also carries the artist's avatar.
+            collect_named(headers.first()?.get("thumbnail")?, "thumbnails", &mut lists);
+            cover_url(lists.first().copied())
+        })
+}
+
+/// The largest listed thumbnail. Album art hosts take the size in the URL, so
+/// ask them for a sharp square instead of the small one listed.
+fn cover_url(thumbnails: Option<&Value>) -> Option<String> {
+    let url = thumbnails?.as_array()?.last()?.get("url")?.as_str()?;
+    let sized = url.contains("googleusercontent.com") || url.contains("ggpht.com");
+    match url.rsplit_once('=') {
+        Some((base, _)) if sized => Some(format!("{base}=w544-h544-l90-rj")),
+        _ => Some(url.to_string()),
+    }
 }
 
 fn collect_named<'a>(value: &'a Value, name: &str, out: &mut Vec<&'a Value>) {
@@ -450,6 +581,56 @@ mod tests {
             "longBylineText": { "runs": runs(byline) },
             "lengthText": { "runs": runs(&[length]) }
         }})
+    }
+
+    #[test]
+    fn album_tracks_take_the_cover_from_the_album_header() {
+        let thumbs = |url: &str| json!({ "thumbnail": { "thumbnails": [{ "url": url }] } });
+        let response = json!({
+            "header": { "musicResponsiveHeaderRenderer": {
+                "straplineThumbnail": { "musicThumbnailRenderer": thumbs("https://x/avatar") },
+                "thumbnail": { "musicThumbnailRenderer": thumbs("https://x/cover") }
+            }},
+            "contents": [album_row("aaaaaaaaaaa", "Song", None, "3:00")]
+        });
+        let tracks = collection_tracks(&response, &collection(CollectionKind::Album));
+        assert_eq!(tracks[0].art.as_deref(), Some("https://x/cover"));
+    }
+
+    #[test]
+    fn a_video_takes_the_cover_of_the_same_song_only() {
+        let mut song = Track::new("Soon", "Band", TrackSource::youtube_music("aaaaaaaaaaa"));
+        song.art = Some("https://lh3.googleusercontent.com/soon".into());
+        let results = [song.clone()];
+        assert_eq!(matching_cover(&results, "Soon (Official Video)", "Band"), song.art);
+        assert_eq!(matching_cover(&results, "Band - Soon", "Some Channel"), song.art);
+        assert_eq!(matching_cover(&results, "Soon", "Other"), None);
+        assert_eq!(matching_cover(&results, "Later", "Band"), None);
+    }
+
+    #[test]
+    fn cover_urls_are_resized_only_on_album_art_hosts() {
+        let art = |url: &str| cover_url(Some(&json!([{ "url": url }])));
+        assert_eq!(
+            art("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj").as_deref(),
+            Some("https://lh3.googleusercontent.com/abc=w544-h544-l90-rj")
+        );
+        let video = "https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=a";
+        assert_eq!(art(video).as_deref(), Some(video));
+    }
+
+    #[test]
+    fn radio_skips_the_seed_and_video_counterparts() {
+        let response = json!({ "contents": [
+            panel("seed0000000", &["A"], "1:00"),
+            { "playlistPanelVideoWrapperRenderer": {
+                "primaryRenderer": panel("song0000000", &["B"], "2:00"),
+                "counterpart": [{ "counterpartRenderer": panel("video000000", &["B"], "2:10") }]
+            }}
+        ]});
+        let tracks = radio_tracks(&response, "seed0000000");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].source.video_id(), "song0000000");
     }
 
     #[test]

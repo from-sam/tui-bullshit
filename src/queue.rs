@@ -1,7 +1,8 @@
 //! A small ordered playback queue.
 //!
 //! The queue only knows about order and the current entry. Playback policy
-//! (repeat, shuffle, radio refill) is intentionally out of phase 1 scope.
+//! (repeat, radio refill) lives in the player and app. Shuffle is here because
+//! it reorders the entries, so what the list shows is what will play.
 
 use std::time::Duration;
 
@@ -11,13 +12,75 @@ use crate::track::{Track, TrackInfo};
 pub struct Queue {
     tracks: Vec<Track>,
     current: Option<usize>,
+    /// Insertion number of each entry, parallel to `tracks`. Sorting by it
+    /// undoes a shuffle.
+    keys: Vec<u64>,
+    next_key: u64,
+    shuffled: bool,
+    seed: u64,
 }
 
 impl Queue {
     pub fn new(tracks: Vec<Track>) -> Self {
-        Self {
-            tracks,
-            current: None,
+        let mut queue = Self::default();
+        queue.replace(tracks);
+        queue.seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |elapsed| elapsed.as_nanos() as u64);
+        queue
+    }
+
+    pub fn shuffled(&self) -> bool {
+        self.shuffled
+    }
+
+    /// On: shuffles the entries after the current one. Off: restores the order
+    /// the entries were added in. The current track stays current.
+    pub fn set_shuffle(&mut self, on: bool) {
+        self.shuffled = on;
+        if on {
+            self.shuffle_from(self.current.map_or(0, |index| index + 1));
+            return;
+        }
+        let current_key = self.current.map(|index| self.keys[index]);
+        let mut pairs: Vec<(u64, Track)> = self
+            .keys
+            .drain(..)
+            .zip(self.tracks.drain(..))
+            .collect();
+        pairs.sort_by_key(|(key, _)| *key);
+        (self.keys, self.tracks) = pairs.into_iter().unzip();
+        self.current = current_key.and_then(|key| self.keys.iter().position(|k| *k == key));
+    }
+
+    /// Makes `index` the current entry. When shuffled it also moves to the top
+    /// with everything else mixed below it, so no entry is skipped.
+    pub fn start_at(&mut self, index: usize) -> Option<usize> {
+        if index >= self.tracks.len() {
+            return None;
+        }
+        let mut index = index;
+        if self.shuffled {
+            self.tracks.swap(0, index);
+            self.keys.swap(0, index);
+            index = 0;
+            self.shuffle_from(1);
+        }
+        self.current = Some(index);
+        Some(index)
+    }
+
+    /// Fisher-Yates over the tail, driven by a small xorshift generator.
+    fn shuffle_from(&mut self, start: usize) {
+        for last in (start + 1..self.tracks.len()).rev() {
+            let mut x = self.seed.max(1);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.seed = x;
+            let other = start + (x % (last - start + 1) as u64) as usize;
+            self.tracks.swap(last, other);
+            self.keys.swap(last, other);
         }
     }
 
@@ -112,19 +175,33 @@ impl Queue {
         }
     }
 
+    /// Replaces the cover of every entry with this video id.
+    pub fn set_art(&mut self, video_id: &str, url: &str) {
+        for track in &mut self.tracks {
+            if track.source.video_id() == video_id {
+                track.art = Some(url.to_string());
+            }
+        }
+    }
+
     pub fn push(&mut self, track: Track) {
         self.tracks.push(track);
+        self.keys.push(self.next_key);
+        self.next_key += 1;
     }
 
     pub fn clear(&mut self) {
         self.tracks.clear();
+        self.keys.clear();
         self.current = None;
     }
 
     /// Replaces the queue and clears the current entry.
     pub fn replace(&mut self, tracks: Vec<Track>) {
-        self.tracks = tracks;
-        self.current = None;
+        self.clear();
+        for track in tracks {
+            self.push(track);
+        }
     }
 }
 
@@ -143,6 +220,39 @@ mod tests {
 
     fn queue(len: usize) -> Queue {
         Queue::new((0..len).map(track).collect())
+    }
+
+    fn ids(queue: &Queue) -> Vec<String> {
+        queue
+            .tracks()
+            .iter()
+            .map(|track| track.source.video_id().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn shuffle_keeps_the_current_track_and_can_be_undone() {
+        let mut queue = queue(20);
+        let original = ids(&queue);
+        queue.set_current(3);
+        queue.set_shuffle(true);
+        assert_eq!(ids(&queue)[..4], original[..4]);
+        assert_ne!(ids(&queue), original);
+        queue.advance();
+        let playing = queue.current().cloned();
+        queue.set_shuffle(false);
+        assert_eq!(ids(&queue), original);
+        assert_eq!(queue.current().cloned(), playing);
+    }
+
+    #[test]
+    fn starting_a_shuffled_queue_skips_nothing() {
+        let mut queue = queue(5);
+        queue.set_shuffle(true);
+        let chosen = queue.get(3).cloned();
+        assert_eq!(queue.start_at(3), Some(0));
+        assert_eq!(queue.current().cloned(), chosen);
+        assert_eq!(queue.upcoming(10).len(), 4);
     }
 
     #[test]

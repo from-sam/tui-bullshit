@@ -14,6 +14,8 @@ use crate::track::{Collection, Track, TrackInfo};
 
 const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1";
 const CLIENT_VERSION: &str = "1.20250101.01.00";
+/// Search filter that returns song releases only, no videos.
+const SONG_PARAMS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
 const USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
 
@@ -121,6 +123,22 @@ impl MusicService for YtmClient {
         let response = self.post("next", &details_body(video_id))?;
         parse::track_details(&response, video_id)
             .ok_or_else(|| ServiceError::new("no details found for this track"))
+    }
+
+    fn cover(&self, title: &str, artist: &str) -> Result<Option<String>, ServiceError> {
+        let query = format!("{artist} {title}");
+        let response = self.post("search", &filtered_search_body(&query, SONG_PARAMS))?;
+        Ok(parse::matching_cover(
+            &parse::search_results(&response),
+            title,
+            artist,
+        ))
+    }
+
+    fn radio(&self, video_id: &str) -> Result<Vec<Track>, ServiceError> {
+        // The same watch queue the details come from; the rest of it is the radio.
+        let response = self.post("next", &details_body(video_id))?;
+        Ok(parse::radio_tracks(&response, video_id))
     }
 
     fn search_collections(

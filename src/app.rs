@@ -3,12 +3,14 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::art::{ArtFetcher, Cover, Slot};
 use crate::backend::PlaybackBackend;
 use crate::lyrics::{Lyrics, LyricsFetcher, LyricsQuery, LyricsReply};
-use crate::player::{Player, SEEK_STEP_SECS, VOLUME_STEP};
+use crate::player::{PlaybackState, Player, Repeat, SEEK_STEP_SECS, VOLUME_STEP};
 use crate::track::{Collection, Track};
 use crate::ytm::worker::{Reply, ServiceWorker};
-use crate::ytm::SearchFilter;
+use crate::ytm::{parse, SearchFilter};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,9 @@ pub const KEY_HINTS: &[(&str, &str)] = &[
     ("enter", "play selected"),
     ("j/k", "select"),
     ("tab", "queue/lyrics"),
+    ("z", "shuffle"),
+    ("x", "repeat"),
+    ("R", "radio"),
     ("/", "search"),
     ("?", "help"),
     ("q", "quit"),
@@ -63,6 +68,9 @@ pub const HELP_LINES: &[(&str, &str)] = &[
     ("g / G", "Jump to the first / last queue entry (g re-centres lyrics)"),
     ("tab / L", "Switch between the queue and the lyrics"),
     ("r", "Retry the current track after an error"),
+    ("z", "Toggle shuffle"),
+    ("x", "Repeat: off, all, one"),
+    ("R", "Toggle autoplay radio when the queue runs out"),
     ("/", "Search YouTube Music (enter runs it, esc cancels)"),
     ("a", "In search results: add the highlighted track to the queue"),
     ("tab", "In search: switch filter between songs, albums and artists"),
@@ -215,6 +223,21 @@ pub struct App<B: PlaybackBackend> {
     lyrics_fetcher: Option<LyricsFetcher>,
     lyrics_cache: HashMap<String, Lyrics>,
     lyrics_missing: HashSet<String>,
+    /// Add related tracks when the queue runs out.
+    pub radio: bool,
+    /// Video ids radio has already been asked about.
+    radio_requested: HashSet<String>,
+    art: Option<ArtFetcher>,
+    /// Video ids whose details lookup has been answered.
+    details_done: HashSet<String>,
+    /// Video ids already searched for a proper cover.
+    covers_requested: HashSet<String>,
+    /// Artwork of the current track, once it has arrived.
+    pub cover: Option<Cover>,
+    /// Draw artwork with the kitty graphics protocol instead of block cells.
+    pub kitty: bool,
+    /// Where the last frame left room for a kitty image.
+    pub art_slot: Cell<Option<Slot>>,
 }
 
 impl<B: PlaybackBackend> App<B> {
@@ -237,6 +260,123 @@ impl<B: PlaybackBackend> App<B> {
             lyrics_fetcher: None,
             lyrics_cache: HashMap::new(),
             lyrics_missing: HashSet::new(),
+            radio: true,
+            radio_requested: HashSet::new(),
+            art: None,
+            details_done: HashSet::new(),
+            covers_requested: HashSet::new(),
+            cover: None,
+            kitty: false,
+            art_slot: Cell::new(None),
+        }
+    }
+
+    /// Enables cover art by attaching a fetcher.
+    pub fn with_art(mut self, fetcher: ArtFetcher, kitty: bool) -> Self {
+        self.art = Some(fetcher);
+        self.kitty = kitty;
+        self
+    }
+
+    /// Looks for the release cover of the current and next track when all they
+    /// have is a video's picture, or nothing.
+    fn request_covers(&mut self) {
+        if self.art.is_none() {
+            return;
+        }
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        let current = self.player.current().into_iter();
+        for track in current.chain(self.player.queue().upcoming(1)) {
+            let lacking = track.art.as_deref().map_or(true, parse::is_video_thumbnail);
+            if lacking
+                && track.artist != crate::track::UNKNOWN_ARTIST
+                && self
+                    .covers_requested
+                    .insert(track.source.video_id().to_string())
+            {
+                worker.submit_cover(track);
+            }
+        }
+    }
+
+    /// Returns true when the displayed cover changed.
+    fn update_art(&mut self) -> bool {
+        let Some(art) = self.art.as_mut() else {
+            return false;
+        };
+        let previous_key = self.cover.as_ref().map(|c| c.key.clone());
+        self.cover = self
+            .player
+            .current()
+            .and_then(|track| {
+                let looked_up = self.worker.is_none()
+                    || self.details_done.contains(track.source.video_id());
+                art.get(track, looked_up)
+            });
+        let new_key = self.cover.as_ref().map(|c| c.key.clone());
+        previous_key != new_key
+    }
+
+    /// Asks for related tracks once the last queued one is on, so they are
+    /// there before it finishes.
+    fn request_radio(&mut self) {
+        if !self.radio || self.player.repeat() != Repeat::Off || !self.player.state().is_active() {
+            return;
+        }
+        if !self.player.queue().upcoming(1).is_empty() {
+            return;
+        }
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        let Some(track) = self.player.current() else {
+            return;
+        };
+        let seed = track.source.video_id().to_string();
+        if self.radio_requested.insert(seed.clone()) {
+            worker.submit_radio(seed);
+        }
+    }
+
+    fn apply_radio(&mut self, seed: &str, result: Result<Vec<Track>, String>) {
+        // The user may have switched radio off or moved on while it loaded.
+        let current = self.player.current().map(|track| track.source.video_id());
+        if !self.radio || current != Some(seed) || !self.player.queue().upcoming(1).is_empty() {
+            // Allow another request if this seed comes round again.
+            self.radio_requested.remove(seed);
+            return;
+        }
+        let tracks = match result {
+            Ok(tracks) => tracks,
+            Err(message) => {
+                self.notice = Some(format!("Radio failed: {message}"));
+                return;
+            }
+        };
+        let queued: HashSet<String> = self
+            .player
+            .queue()
+            .tracks()
+            .iter()
+            .map(|track| track.source.video_id().to_string())
+            .collect();
+        let first_new = self.player.queue().len();
+        for track in tracks
+            .into_iter()
+            .filter(|track| !queued.contains(track.source.video_id()))
+            .take(25)
+        {
+            self.player.queue_mut().push(track);
+        }
+        if self.player.queue().len() == first_new {
+            self.notice = Some("Radio found nothing new".to_string());
+        } else if self.player.state() == &PlaybackState::Ended {
+            // The last track finished before the suggestions arrived.
+            self.player.play_index(first_new);
+        } else if self.player.state().is_active() {
+            self.player.refresh_prefetch();
         }
     }
 
@@ -280,18 +420,22 @@ impl<B: PlaybackBackend> App<B> {
     /// queue highlight following automatic track changes.
     pub fn tick(&mut self) -> bool {
         self.frame = self.frame.wrapping_add(1);
-        self.poll_worker();
+        let worker_changed = self.poll_worker();
         self.request_missing_details();
-        self.update_lyrics();
-        let changed = self.player.poll();
+        let lyrics_changed = self.update_lyrics();
+        let player_changed = self.player.poll();
+        self.request_radio();
+        self.request_covers();
+        let art_changed = self.update_art();
         let current = self.player.queue().current_index();
-        if current != self.last_current {
+        let selection_changed = current != self.last_current;
+        if selection_changed {
             self.last_current = current;
             if let Some(index) = current {
                 self.selected = index;
             }
         }
-        changed
+        worker_changed || lyrics_changed || player_changed || art_changed || selection_changed
     }
 
     /// Handles one key press. Returns true when the key was consumed.
@@ -365,6 +509,19 @@ impl<B: PlaybackBackend> App<B> {
             }
             KeyCode::Left | KeyCode::Char('h') => self.player.seek_relative(-SEEK_STEP_SECS),
             KeyCode::Right | KeyCode::Char('l') => self.player.seek_relative(SEEK_STEP_SECS),
+            KeyCode::Char('z') => {
+                let handled = self.player.toggle_shuffle();
+                self.sync_selection();
+                handled
+            }
+            KeyCode::Char('x') => self.player.cycle_repeat(),
+            KeyCode::Char('R') => {
+                self.radio = !self.radio;
+                self.radio_requested.clear();
+                let state = if self.radio { "on" } else { "off" };
+                self.notice = Some(format!("Autoplay radio {state}"));
+                true
+            }
             KeyCode::Char('/') => self.open_search(),
             KeyCode::Char('j') => self.select_next(),
             KeyCode::Char('k') => self.select_previous(),
@@ -460,13 +617,16 @@ impl<B: PlaybackBackend> App<B> {
     }
 
     /// Collects provider replies and, while the lyrics pane is open, starts a
-    /// lookup when the current track changes.
-    fn update_lyrics(&mut self) {
+    /// lookup when the current track changes. Returns true when the lyrics
+    /// state changed.
+    fn update_lyrics(&mut self) -> bool {
         let replies = match &self.lyrics_fetcher {
             Some(fetcher) => fetcher.poll(),
-            None => return,
+            None => return false,
         };
+        let mut changed = false;
         for reply in replies {
+            changed = true;
             self.apply_lyrics_reply(reply);
         }
 
@@ -475,39 +635,40 @@ impl<B: PlaybackBackend> App<B> {
             if synced && touched.elapsed() >= SCROLL_HOLD {
                 self.lyrics.scroll = 0;
                 self.lyrics.touched = None;
+                changed = true;
             }
         }
 
         if self.pane != Pane::Lyrics {
-            return;
+            return changed;
         }
         let Some(track) = self.player.current() else {
-            return;
+            return changed;
         };
         let video_id = track.source.video_id().to_string();
         if self.lyrics.video_id.as_deref() == Some(video_id.as_str()) {
-            return;
+            return changed;
         }
         // Without an artist the lookups are guesses; wait for track details.
         if track.needs_details() && track.artist == crate::track::UNKNOWN_ARTIST && self.worker.is_some()
         {
-            return;
+            return changed;
         }
 
         if let Some(lyrics) = self.lyrics_cache.get(&video_id) {
             let lyrics = lyrics.clone();
             self.lyrics.reset(video_id, LyricsStatus::Idle, 0);
             self.lyrics.lyrics = Some(lyrics);
-            return;
+            return true;
         }
         if self.lyrics_missing.contains(&video_id) {
             self.lyrics.reset(video_id, LyricsStatus::NotFound, 0);
-            return;
+            return true;
         }
         let query = LyricsQuery::from_track(track);
         let waiting = match &self.lyrics_fetcher {
             Some(fetcher) => fetcher.request(&video_id, &query),
-            None => return,
+            None => return changed,
         };
         let status = if waiting == 0 {
             LyricsStatus::NotFound
@@ -515,6 +676,7 @@ impl<B: PlaybackBackend> App<B> {
             LyricsStatus::Loading
         };
         self.lyrics.reset(video_id, status, waiting);
+        true
     }
 
     fn apply_lyrics_reply(&mut self, reply: LyricsReply) {
@@ -668,8 +830,7 @@ impl<B: PlaybackBackend> App<B> {
             KeyCode::Enter if len > 0 => {
                 let index = self.search.selected;
                 let tracks = self.search.results.clone();
-                self.player.queue_mut().replace(tracks);
-                self.player.play_index(index);
+                self.player.replace_and_play(tracks, index);
                 self.sync_selection();
                 self.mode = Mode::Queue;
             }
@@ -688,12 +849,22 @@ impl<B: PlaybackBackend> App<B> {
         true
     }
 
-    fn poll_worker(&mut self) {
+    /// Returns true when any replies were processed.
+    fn poll_worker(&mut self) -> bool {
         let Some(worker) = self.worker.as_mut() else {
-            return;
+            return false;
         };
-        for reply in worker.poll() {
+        let replies = worker.poll();
+        let mut changed = false;
+        for reply in replies {
+            changed = true;
             match reply {
+                Reply::Cover { video_id, url } => {
+                    if let Some(url) = url {
+                        self.player.set_art(&video_id, &url);
+                    }
+                }
+                Reply::Radio(reply) => self.apply_radio(&reply.seed, reply.result),
                 Reply::Search(reply) => {
                     if self.search.pending != Some(reply.id) {
                         continue;
@@ -745,12 +916,14 @@ impl<B: PlaybackBackend> App<B> {
                 // A failed lookup is not worth interrupting playback for; the
                 // track just keeps whatever metadata it already had.
                 Reply::Details(reply) => {
+                    self.details_done.insert(reply.video_id.clone());
                     if let Ok(info) = reply.result {
                         self.player.apply_details(&reply.video_id, &info);
                     }
                 }
             }
         }
+        changed
     }
 
     /// Looks up metadata for queued tracks that only have a placeholder.
@@ -758,8 +931,18 @@ impl<B: PlaybackBackend> App<B> {
         let Some(worker) = self.worker.as_mut() else {
             return;
         };
+        // Covers are only looked up for what is on or about to be, so a long
+        // queue does not hold up searches.
+        let soon: Vec<&str> = self
+            .player
+            .current()
+            .into_iter()
+            .chain(self.player.queue().upcoming(1))
+            .filter(|track| track.art.is_none())
+            .map(|track| track.source.video_id())
+            .collect();
         for track in self.player.queue().tracks() {
-            if track.needs_details()
+            if (track.needs_details() || soon.contains(&track.source.video_id()))
                 && self
                     .details_requested
                     .insert(track.source.video_id().to_string())
@@ -1319,6 +1502,7 @@ mod tests {
                     album: Some("Real Album".into()),
                     year: Some("2001".into()),
                     duration: Some(Duration::from_secs(200)),
+                    art: None,
                 })
             }
         }

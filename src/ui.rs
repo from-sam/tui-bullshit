@@ -18,7 +18,8 @@ use crate::app::{
 };
 use crate::backend::PlaybackBackend;
 use crate::lyrics::{Lyrics, Timing};
-use crate::player::PlaybackState;
+use crate::art::{self, Slot};
+use crate::player::{PlaybackState, Repeat};
 use crate::track::{format_optional_time, format_time, Collection, Track};
 use crate::ytm::SearchFilter;
 
@@ -70,6 +71,7 @@ const NOTE: [&str; 8] = [
 ];
 
 pub fn draw<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>) {
+    app.art_slot.set(None);
     let area = frame.area();
     let inner = area.inner(Margin {
         horizontal: 1,
@@ -104,6 +106,33 @@ pub fn draw<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>) {
     if app.show_help {
         draw_help(frame, area);
     }
+    // A kitty image sits above the text, so hide it under any overlay.
+    if app.mode != Mode::Queue || app.show_help {
+        app.art_slot.set(None);
+    }
+}
+
+/// Shuffle, repeat and radio indicators at the right end of the tab bar.
+fn draw_modes<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
+    let style = |on: bool| {
+        if on {
+            accent().add_modifier(Modifier::BOLD)
+        } else {
+            dim()
+        }
+    };
+    let repeat = app.player.repeat();
+    let line = Line::from(vec![
+        Span::styled("⇄", style(app.player.queue().shuffled())),
+        Span::raw("  "),
+        Span::styled(
+            if repeat == Repeat::One { "↻1" } else { "↻" },
+            style(repeat != Repeat::Off),
+        ),
+        Span::raw("  "),
+        Span::styled("∞", style(app.radio)),
+    ]);
+    frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), area);
 }
 
 fn draw_tabs<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
@@ -119,6 +148,7 @@ fn draw_tabs<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
         Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
         area,
     );
+    draw_modes(frame, app, area);
 }
 
 fn state_icon(state: &PlaybackState, frame: u64) -> String {
@@ -397,6 +427,46 @@ fn draw_cover<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
             }
         }
         None => {}
+    }
+
+    // Cells are about twice as tall as wide, so a square is 2 columns per row.
+    let room = area.height.saturating_sub(info.len() as u16 + 2);
+    let rows = room.min(area.width / 2);
+    let cover = app
+        .cover
+        .as_ref()
+        .filter(|cover| app.player.current().map(art::cover_key).as_ref() == Some(&cover.key));
+    if let Some(cover) = cover.filter(|_| rows >= 4) {
+        let used = rows + 1 + info.len() as u16;
+        let top = area.y + area.height.saturating_sub(used) / 2;
+        let picture = Rect {
+            x: area.x + (area.width - rows * 2) / 2,
+            y: top,
+            width: rows * 2,
+            height: rows,
+        };
+        if app.kitty {
+            app.art_slot.set(Some(Slot {
+                x: picture.x,
+                y: picture.y,
+                cols: picture.width,
+                rows: picture.height,
+            }));
+        } else {
+            art::draw_blocks(frame.buffer_mut(), picture, &cover.image);
+        }
+        let below = Rect {
+            y: top + rows + 1,
+            height: (area.y + area.height).saturating_sub(top + rows + 1),
+            ..area
+        };
+        frame.render_widget(
+            Paragraph::new(info)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            below,
+        );
+        return;
     }
 
     let height = area.height as usize;

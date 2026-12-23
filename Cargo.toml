@@ -11,3 +11,10 @@ ratatui = "0.28"
 serde_json = "1"
 ureq = { version = "2.9", features = ["json"] }
 sha1 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[profile.release]
+# Optimize for binary size; increases compile time slightly.
+opt-level = "z"
+lto = "fat"
+codegen-units = 1

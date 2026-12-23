@@ -12,12 +12,13 @@
 //! [`Prefetcher::forget`]), which then falls back to a normal load.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::track::watch_url;
 
@@ -32,7 +33,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CACHED: usize = 32;
 
 /// Turns a video id into a directly playable stream URL.
-pub trait StreamResolver: Send + 'static {
+pub trait StreamResolver: Send + Sync + 'static {
     fn resolve(&self, video_id: &str) -> Result<String, String>;
 }
 
@@ -103,6 +104,55 @@ pub fn parse_stream_url(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Directory for on-disk stream-URL cache, keyed by video id.
+fn disk_cache_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".cache/ytm-tui/streams"))
+}
+
+/// Reads a fresh stream URL from the on-disk cache, if present and within TTL.
+fn disk_cache_get(video_id: &str, ttl: Duration) -> Option<String> {
+    let dir = disk_cache_dir()?;
+    let path = dir.join(video_id);
+    let data = fs::read_to_string(&path).ok()?;
+    let mut lines = data.lines();
+    let timestamp_millis = lines.next()?.parse::<u64>().ok()?;
+    let url = lines.next()?.to_string();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let elapsed = Duration::from_millis(now.saturating_sub(timestamp_millis));
+    if elapsed < ttl {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// Writes a resolved stream URL to the on-disk cache.
+fn disk_cache_put(video_id: &str, url: &str) {
+    let Some(dir) = disk_cache_dir() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(video_id);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let content = format!("{timestamp}\n{url}\n");
+    let _ = fs::write(&path, content);
+}
+
+/// Removes a stream URL from the on-disk cache.
+fn disk_cache_delete(video_id: &str) {
+    let Some(dir) = disk_cache_dir() else {
+        return;
+    };
+    let _ = fs::remove_file(dir.join(video_id));
+}
+
 struct Resolved {
     url: String,
     at: Instant,
@@ -139,8 +189,14 @@ impl Prefetcher {
             wake: Condvar::new(),
             ttl,
         });
-        let worker = Arc::clone(&shared);
-        thread::spawn(move || run(&worker, &resolver));
+        let resolver = Arc::new(resolver);
+        // Resolve several upcoming tracks in parallel so skipping feels instant.
+        let num_workers = 3usize;
+        for _ in 0..num_workers {
+            let worker = Arc::clone(&shared);
+            let resolver = Arc::clone(&resolver);
+            thread::spawn(move || run(&worker, resolver.as_ref()));
+        }
         Self { shared }
     }
 
@@ -163,7 +219,7 @@ impl Prefetcher {
             }
         }
         drop(inner);
-        self.shared.wake.notify_one();
+        self.shared.wake.notify_all();
     }
 
     /// The ready stream URL for `video_id`, if one was resolved and is still fresh.
@@ -174,11 +230,13 @@ impl Prefetcher {
             .get(video_id)
             .filter(|resolved| resolved.at.elapsed() < ttl)
             .map(|resolved| resolved.url.clone())
+            .or_else(|| disk_cache_get(video_id, ttl))
     }
 
     /// Drops a URL that turned out not to work.
     pub fn forget(&self, video_id: &str) {
         lock(&self.shared).cache.remove(video_id);
+        disk_cache_delete(video_id);
     }
 }
 
@@ -216,14 +274,17 @@ fn run(shared: &Shared, resolver: &impl StreamResolver) {
         let mut inner = lock(shared);
         inner.in_flight = None;
         if let Ok(url) = result {
+            let id_for_disk = id.clone();
             inner.cache.insert(
                 id,
                 Resolved {
-                    url,
+                    url: url.clone(),
                     at: Instant::now(),
                 },
             );
             prune(&mut inner, shared.ttl);
+            // Persist to disk so cold starts skip re-resolution on restart.
+            disk_cache_put(&id_for_disk, &url);
         }
     }
 }
@@ -264,6 +325,10 @@ mod tests {
     }
 
     fn prefetcher(ttl: Duration) -> (Prefetcher, Arc<Mutex<Vec<String>>>) {
+        // Clear the on-disk cache so parallel tests don't pollute each other.
+        if let Some(dir) = disk_cache_dir() {
+            let _ = fs::remove_dir_all(&dir);
+        }
         let calls = Arc::new(Mutex::new(Vec::new()));
         let resolver = Recording {
             calls: Arc::clone(&calls),

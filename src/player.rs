@@ -65,6 +65,14 @@ impl PlaybackState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
 pub struct Player<B: PlaybackBackend> {
     backend: B,
     queue: Queue,
@@ -81,6 +89,7 @@ pub struct Player<B: PlaybackBackend> {
     /// True once the current track has been retried without its prefetched
     /// stream, so a genuinely broken track is not reloaded forever.
     retried_fresh: bool,
+    repeat: Repeat,
 }
 
 impl<B: PlaybackBackend> Player<B> {
@@ -99,6 +108,7 @@ impl<B: PlaybackBackend> Player<B> {
             last_error: None,
             prefetch_ahead: DEFAULT_PREFETCH,
             retried_fresh: false,
+            repeat: Repeat::Off,
         }
     }
 
@@ -164,6 +174,43 @@ impl<B: PlaybackBackend> Player<B> {
         self.auto_advance = enabled;
     }
 
+    pub fn repeat(&self) -> Repeat {
+        self.repeat
+    }
+
+    /// Off → all → one → off.
+    pub fn cycle_repeat(&mut self) -> bool {
+        self.repeat = match self.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
+        self.refresh_if_active();
+        true
+    }
+
+    pub fn toggle_shuffle(&mut self) -> bool {
+        let on = !self.queue.shuffled();
+        self.queue.set_shuffle(on);
+        self.refresh_if_active();
+        true
+    }
+
+    /// Swaps in a new queue and plays the chosen entry of it.
+    pub fn replace_and_play(&mut self, tracks: Vec<Track>, index: usize) -> bool {
+        self.queue.replace(tracks);
+        match self.queue.start_at(index) {
+            Some(index) => self.play_index(index),
+            None => false,
+        }
+    }
+
+    fn refresh_if_active(&mut self) {
+        if self.state.is_active() {
+            self.refresh_prefetch();
+        }
+    }
+
     /// How many upcoming tracks are prefetched (0 turns prefetching off).
     pub fn prefetch_ahead(&self) -> usize {
         self.prefetch_ahead
@@ -179,12 +226,23 @@ impl<B: PlaybackBackend> Player<B> {
         if self.prefetch_ahead == 0 {
             return;
         }
-        let upcoming: Vec<crate::track::TrackSource> = self
-            .queue
-            .upcoming(self.prefetch_ahead)
-            .iter()
-            .map(|track| track.source.clone())
-            .collect();
+        let upcoming: Vec<crate::track::TrackSource> = match (self.repeat, self.queue.current()) {
+            (Repeat::One, Some(track)) => vec![track.source.clone()],
+            (repeat, _) => {
+                let wrapped = if repeat == Repeat::All {
+                    self.queue.tracks()
+                } else {
+                    &[]
+                };
+                self.queue
+                    .upcoming(self.prefetch_ahead)
+                    .iter()
+                    .chain(wrapped)
+                    .take(self.prefetch_ahead)
+                    .map(|track| track.source.clone())
+                    .collect()
+            }
+        };
         self.backend.prefetch(&upcoming);
     }
 
@@ -211,6 +269,16 @@ impl<B: PlaybackBackend> Player<B> {
                 if self.duration.is_none() {
                     self.duration = info.duration;
                 }
+            }
+        }
+    }
+
+    /// Replaces a track's cover, in the queue and on the current track.
+    pub fn set_art(&mut self, video_id: &str, url: &str) {
+        self.queue.set_art(video_id, url);
+        if let Some(current) = self.current.as_mut() {
+            if current.source.video_id() == video_id {
+                current.art = Some(url.to_string());
             }
         }
     }
@@ -324,6 +392,7 @@ impl<B: PlaybackBackend> Player<B> {
         }
         match self.queue.advance() {
             Some(index) => self.play_index(index),
+            None if self.repeat == Repeat::All => self.play_index(0),
             None => self.finish_queue(),
         }
     }
@@ -557,7 +626,12 @@ impl<B: PlaybackBackend> Player<B> {
     fn on_track_ended(&mut self) {
         self.position = self.duration.unwrap_or(self.position);
         if self.auto_advance {
-            if let Some(index) = self.queue.advance() {
+            let next = match self.repeat {
+                Repeat::One => self.queue.current_index(),
+                Repeat::All => self.queue.advance().or(Some(0)),
+                Repeat::Off => self.queue.advance(),
+            };
+            if let Some(index) = next {
                 self.play_index(index);
                 return;
             }
@@ -609,6 +683,31 @@ mod tests {
     fn set_position(player: &mut Player<FakeBackend>, seconds: u64) {
         player.backend_mut().position = Duration::from_secs(seconds);
         player.poll();
+    }
+
+    fn finish_track(player: &mut Player<FakeBackend>) {
+        let token = player.token();
+        player.backend_mut().emit_started(token);
+        player.poll();
+        player.handle_event(BackendEvent::Ended { token });
+    }
+
+    #[test]
+    fn repeat_one_replays_and_repeat_all_wraps() {
+        let mut player = playing_player(2);
+        player.cycle_repeat();
+        player.cycle_repeat();
+        assert_eq!(player.repeat(), Repeat::One);
+        finish_track(&mut player);
+        assert_eq!(player.queue().current_index(), Some(0));
+        assert_eq!(player.state(), &PlaybackState::Loading);
+
+        player.cycle_repeat();
+        player.cycle_repeat();
+        assert_eq!(player.repeat(), Repeat::All);
+        player.play_index(1);
+        finish_track(&mut player);
+        assert_eq!(player.queue().current_index(), Some(0));
     }
 
     #[test]

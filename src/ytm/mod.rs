@@ -115,6 +115,19 @@ pub trait MusicService: Send + 'static {
         Err(ServiceError::new("opening albums and artists is not supported"))
     }
 
+    /// Related tracks to carry on with after `video_id` (YouTube Music radio).
+    fn radio(&self, video_id: &str) -> Result<Vec<Track>, ServiceError> {
+        let _ = video_id;
+        Err(ServiceError::new("radio is not supported"))
+    }
+
+    /// The cover of the song release matching this title and artist, for
+    /// tracks that only have a video's picture.
+    fn cover(&self, title: &str, artist: &str) -> Result<Option<String>, ServiceError> {
+        let _ = (title, artist);
+        Ok(None)
+    }
+
     /// Title, artist, album, year and length for one video id.
     fn details(&self, video_id: &str) -> Result<TrackInfo, ServiceError> {
         let _ = video_id;

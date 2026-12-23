@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use crossterm::event::{self, Event, KeyEventKind};
@@ -12,9 +12,10 @@ use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use ytm_tui::app::{App, HELP_LINES, KEY_HINTS};
+use ytm_tui::app::{App, LyricsStatus, SearchStatus, HELP_LINES, KEY_HINTS};
+use ytm_tui::art::{self, ArtFetcher, ArtMode, KittyPainter};
 use ytm_tui::backend::mpv::MpvBackend;
-use ytm_tui::player::{Player, DEFAULT_PREFETCH, MAX_PREFETCH};
+use ytm_tui::player::{Player, DEFAULT_PREFETCH, MAX_PREFETCH, PlaybackState};
 use ytm_tui::track::Track;
 use ytm_tui::ui;
 use ytm_tui::ytm::auth::{self, Auth};
@@ -162,6 +163,7 @@ ENVIRONMENT:
     YTM_TUI_MPV        mpv executable to use (default: mpv)
     YTM_TUI_YTDLP      yt-dlp executable used for prefetching (default: yt-dlp)
     YTM_TUI_COOKIES    Cookie file to use instead of the default path
+    YTM_TUI_ART        Cover art: kitty, blocks or off (default: detected)
 
 REQUIREMENTS:
     mpv and yt-dlp must be installed, and mpv must be able to open an audio
@@ -259,6 +261,10 @@ fn run_tui(
     let mut app = App::new(player)
         .with_search(ServiceWorker::spawn(client))
         .with_lyrics(LyricsFetcher::standard());
+    let art_mode = art::detect_mode();
+    if art_mode != ArtMode::Off {
+        app = app.with_art(ArtFetcher::spawn(), art_mode == ArtMode::Kitty);
+    }
     if start_with_search {
         app = app.start_in_search();
     }
@@ -292,20 +298,65 @@ fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App<MpvBackend>,
 ) -> Result<()> {
+    let mut painter = KittyPainter::default();
+    // Redraw at least this often while something is animating (playback or a
+    // pending async lookup showing a spinner) so the UI stays smooth.
+    let active_draw_interval = Duration::from_millis(200);
+    let mut last_draw = Instant::now();
+    // Set on startup, after terminal input, and after a resize so the screen is
+    // always redrawn for changes that don't come through `tick`.
+    let mut dirty = true;
     while !app.should_quit {
-        app.tick();
-        terminal
-            .draw(|frame| ui::draw(frame, app))
-            .context("failed to draw the interface")?;
+        let changed = app.tick();
+        let playing = matches!(
+            app.player.state(),
+            PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading
+        );
+        let pending = app.search.status == SearchStatus::Searching
+            || matches!(app.lyrics.status, LyricsStatus::Loading);
+        let animating = playing || pending;
 
-        if event::poll(Duration::from_millis(100)).context("failed to poll terminal events")? {
-            if let Event::Key(key) = event::read().context("failed to read a terminal event")? {
-                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        let should_draw =
+            dirty || changed || (animating && last_draw.elapsed() >= active_draw_interval);
+        if should_draw {
+            dirty = false;
+            terminal
+                .draw(|frame| ui::draw(frame, app))
+                .context("failed to draw the interface")?;
+            painter
+                .sync(&mut io::stdout(), app.art_slot.get(), app.cover.as_ref())
+                .context("failed to draw the cover art")?;
+            last_draw = Instant::now();
+        }
+
+        // Poll quickly while something is happening (position updates, backend
+        // events, search/lyrics spinners). When completely idle, sleep on a
+        // longer poll so the CPU can idle; input still wakes us immediately.
+        let timeout = if playing {
+            Duration::from_millis(50)
+        } else if pending {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(1000)
+        };
+        if event::poll(timeout).context("failed to poll terminal events")? {
+            match event::read().context("failed to read a terminal event")? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
                     app.handle_key(key);
+                    dirty = true;
                 }
+                // Resizing clears the screen, images included.
+                Event::Resize(..) => {
+                    painter.reset(&mut io::stdout())?;
+                    dirty = true;
+                }
+                _ => {}
             }
         }
     }
+    painter.reset(&mut io::stdout())?;
     Ok(())
 }
 

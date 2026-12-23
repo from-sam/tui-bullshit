@@ -7,6 +7,7 @@
 //! the next tracks' stream URLs ahead of time.
 
 pub mod app;
+pub mod art;
 pub mod backend;
 pub mod lyrics;
 pub mod player;

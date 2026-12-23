@@ -51,6 +51,8 @@ pub struct TrackInfo {
     pub album: Option<String>,
     pub year: Option<String>,
     pub duration: Option<Duration>,
+    /// URL of the album, single or episode cover.
+    pub art: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +66,8 @@ pub struct Track {
     /// with the real stream duration once the file is open.
     pub duration: Option<Duration>,
     pub source: TrackSource,
+    /// URL of the cover, when YouTube Music has reported one.
+    pub art: Option<String>,
 }
 
 impl Track {
@@ -75,6 +79,7 @@ impl Track {
             year: None,
             duration: None,
             source,
+            art: None,
         }
     }
 
@@ -107,6 +112,11 @@ impl Track {
         }
         if info.year.is_some() {
             self.year = info.year.clone();
+        }
+        // Keep a cover that is already there: a lookup by video id may only know
+        // the video's picture, not the album's.
+        if self.art.is_none() {
+            self.art = info.art.clone();
         }
         if info.duration.is_some() {
             self.duration = info.duration;
@@ -205,6 +215,7 @@ mod tests {
             album: Some("Whenever You Need Somebody".into()),
             year: Some("1987".into()),
             duration: Some(Duration::from_secs(213)),
+            art: None,
         });
         assert!(!track.needs_details());
         assert_eq!(track.title, "Never Gonna Give You Up");

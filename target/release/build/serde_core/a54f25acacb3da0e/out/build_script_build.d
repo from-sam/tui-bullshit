@@ -1,0 +1,5 @@
+/home/lua/tui-bullshit/target/release/build/serde_core/a54f25acacb3da0e/out/build_script_build.d: /home/lua/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_core-1.0.230/build.rs
+
+/home/lua/tui-bullshit/target/release/build/serde_core/a54f25acacb3da0e/out/build_script_build: /home/lua/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_core-1.0.230/build.rs
+
+/home/lua/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_core-1.0.230/build.rs:
