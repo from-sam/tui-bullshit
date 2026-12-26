@@ -273,11 +273,11 @@ fn draw_now_playing<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: R
     }
     let info_height = info.len() as u16;
 
-    let current_key = app.player.current().map(art::cover_key);
-    let cover = app
-        .cover
-        .as_ref()
-        .filter(|cover| current_key.as_ref() == Some(&cover.key));
+    let cover = app.cover.as_ref().filter(|cover| {
+        app.player
+            .current()
+            .is_some_and(|track| art::cover_key_matches(track, &cover.key))
+    });
 
     // Cells are about twice as tall as wide, so a square is 2 columns per row.
     let room = area.height.saturating_sub(info_height + 2);
@@ -299,7 +299,12 @@ fn draw_now_playing<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: R
                 rows: picture.height,
             }));
         } else {
-            art::draw_blocks(frame.buffer_mut(), picture, &cover.image);
+            art::draw_cover_blocks(
+                frame.buffer_mut(),
+                picture,
+                cover,
+                &mut app.block_art.borrow_mut(),
+            );
         }
         let below_y = top + rows + 1;
         let below = Rect {
@@ -456,6 +461,19 @@ fn lyrics_row<B: PlaybackBackend>(
     Line::from(Span::styled(truncate(text, width), style))
 }
 
+/// Visible `[start, end)` slice and selected index relative to it, matching
+/// the scrolling behaviour of a plain `List` with one-line items.
+fn visible_range(len: usize, selected: usize, height: u16) -> (usize, usize, usize) {
+    if len == 0 || height == 0 {
+        return (0, 0, 0);
+    }
+    let height = height as usize;
+    let selected = selected.min(len - 1);
+    let start = (selected + 1).saturating_sub(height);
+    let end = (start + height).min(len);
+    (start, end, selected - start)
+}
+
 fn draw_queue<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, inner: Rect) {
     let queue = app.player.queue();
     if queue.is_empty() {
@@ -468,14 +486,20 @@ fn draw_queue<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, inner: Rect) 
 
     let width = inner.width as usize;
     let current = queue.current_index();
-    let items: Vec<ListItem> = queue
-        .tracks()
+    let (start, end, selected_row) = visible_range(queue.len(), app.selected, inner.height);
+    if start == end {
+        return;
+    }
+    let items: Vec<ListItem> = queue.tracks()[start..end]
         .iter()
         .enumerate()
-        .map(|(index, track)| ListItem::new(queue_row(track, width, current == Some(index))))
+        .map(|(offset, track)| {
+            let index = start + offset;
+            ListItem::new(queue_row(track, width, current == Some(index)))
+        })
         .collect();
     let list = List::new(items).highlight_style(selected());
-    let mut state = ListState::default().with_selected(Some(app.selected.min(queue.len() - 1)));
+    let mut state = ListState::default().with_selected(Some(selected_row));
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
@@ -508,7 +532,8 @@ fn queue_row(track: &Track, width: usize, playing: bool) -> Line<'static> {
     if artist_room >= 6 {
         let artist = truncate(&track.artist, artist_room);
         used += 2 + text_width(&artist);
-        spans.push(Span::styled(format!("  {artist}"), dim()));
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(artist, dim()));
     }
     let padding = width.saturating_sub(2 + used + length_width);
     spans.push(Span::raw(" ".repeat(padding)));
@@ -541,17 +566,15 @@ fn draw_progress<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect
 
     let bar_width = width - used;
     let ratio = app.player.progress_ratio().clamp(0.0, 1.0);
-    let filled = (ratio * bar_width as f64).round() as usize;
-    let mut spans = vec![Span::styled(elapsed, dim()), Span::raw("  ")];
-    for column in 0..bar_width {
-        if column < filled {
-            spans.push(Span::styled("━", accent()));
-        } else {
-            spans.push(Span::styled("─", faint()));
-        }
-    }
-    spans.push(Span::raw("  "));
-    spans.push(Span::styled(duration, dim()));
+    let filled = ((ratio * bar_width as f64).round() as usize).min(bar_width);
+    let spans = vec![
+        Span::styled(elapsed, dim()),
+        Span::raw("  "),
+        Span::styled("━".repeat(filled), accent()),
+        Span::styled("─".repeat(bar_width - filled), faint()),
+        Span::raw("  "),
+        Span::styled(duration, dim()),
+    ];
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -730,23 +753,24 @@ fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
     frame.render_widget(Paragraph::new(Span::styled(status, style)), rows[4]);
 
     let width = rows[5].width as usize;
-    let items: Vec<ListItem> = if collections {
-        app.search
-            .collections
+    let (start, end, selected_row) = visible_range(count, app.search.selected, rows[5].height);
+    let items: Vec<ListItem> = if start == end {
+        Vec::new()
+    } else if collections {
+        app.search.collections[start..end]
             .iter()
             .map(|collection| ListItem::new(collection_row(collection, width)))
             .collect()
     } else {
-        app.search
-            .results
+        app.search.results[start..end]
             .iter()
             .map(|track| ListItem::new(queue_row(track, width, false)))
             .collect()
     };
     let list = List::new(items).highlight_style(selected());
     let mut state = ListState::default();
-    if count > 0 {
-        state.select(Some(app.search.selected.min(count - 1)));
+    if start != end {
+        state.select(Some(selected_row));
     }
     frame.render_stateful_widget(list, rows[5], &mut state);
 

@@ -45,6 +45,11 @@ pub fn detect_mode() -> ArtMode {
     }
 }
 
+/// Fallback cover for a video that has no cover art URL yet.
+pub fn thumbnail_url(video_id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+}
+
 /// What a track's artwork is cached under: the picture's URL, else its album
 /// (so every song on it shares one), else the video itself.
 pub fn cover_key(track: &Track) -> String {
@@ -59,6 +64,23 @@ pub fn cover_key(track: &Track) -> String {
             format!("album:{}\u{1f}{album}", artist.trim())
         }
         _ => format!("video:{}", track.source.video_id()),
+    }
+}
+
+/// Checks whether `key` is the cover key for `track` without building a new
+/// string, for hot rendering and notification paths.
+pub fn cover_key_matches(track: &Track, key: &str) -> bool {
+    if let Some(url) = track.art.as_deref() {
+        return url == key;
+    }
+    match &track.album {
+        Some(album) if !album.is_empty() => {
+            let artist = track.artist.split([',', '&']).next().unwrap_or_default();
+            key.strip_prefix("album:")
+                .and_then(|rest| rest.split_once('\u{1f}'))
+                == Some((artist.trim(), album.as_str()))
+        }
+        _ => key.strip_prefix("video:") == Some(track.source.video_id()),
     }
 }
 
@@ -132,6 +154,15 @@ impl ArtFetcher {
         let image = self.cache.get(&key)?.clone()?;
         Some(Cover { key, image })
     }
+
+    /// True once the cover request for `track` has failed, so callers know no
+    /// image will arrive until its artwork URL changes.
+    pub fn cover_failed(&self, track: &Track, looked_up: bool) -> bool {
+        if let Some(art) = track.art.as_deref() {
+            return self.failed.contains(art);
+        }
+        looked_up && self.failed.contains(&thumbnail_url(track.source.video_id()))
+    }
 }
 
 fn fetch(url: &str) -> Option<RgbImage> {
@@ -183,6 +214,77 @@ pub fn draw_blocks(buffer: &mut Buffer, area: Rect, image: &RgbImage) {
                 .set_bg(color(column, y + 1));
         }
     }
+}
+
+/// Cached resized half-block artwork so a redraw only paints cells instead of
+/// resizing the whole cover again.
+#[derive(Default)]
+pub struct BlockArtCache {
+    cached: Option<BlockArt>,
+}
+
+struct BlockArt {
+    source: Arc<RgbImage>,
+    width: u16,
+    pixel_height: u32,
+    resized: RgbImage,
+}
+
+impl BlockArtCache {
+    fn get(&mut self, area: Rect, cover: &Cover) -> &RgbImage {
+        let pixel_height = u32::from(area.height) * 2;
+        let fresh = self.cached.as_ref().is_some_and(|cached| {
+            Arc::ptr_eq(&cached.source, &cover.image)
+                && cached.width == area.width
+                && cached.pixel_height == pixel_height
+        });
+        if !fresh {
+            let resized = imageops::resize(
+                cover.image.as_ref(),
+                area.width.into(),
+                pixel_height,
+                FilterType::Triangle,
+            );
+            self.cached = Some(BlockArt {
+                source: Arc::clone(&cover.image),
+                width: area.width,
+                pixel_height,
+                resized,
+            });
+        }
+        &self.cached.as_ref().expect("cached above").resized
+    }
+}
+
+fn paint_blocks(buffer: &mut Buffer, area: Rect, small: &RgbImage) {
+    let color = |x: u16, y: u32| {
+        let [r, g, b] = small.get_pixel(x.into(), y).0;
+        Color::Rgb(r, g, b)
+    };
+    for row in 0..area.height {
+        for column in 0..area.width {
+            let y = u32::from(row) * 2;
+            buffer[(area.x + column, area.y + row)]
+                .set_symbol("▀")
+                .set_fg(color(column, y))
+                .set_bg(color(column, y + 1));
+        }
+    }
+}
+
+/// [`draw_blocks`] with the resized image cached across frames.
+pub fn draw_cover_blocks(
+    buffer: &mut Buffer,
+    area: Rect,
+    cover: &Cover,
+    cache: &mut BlockArtCache,
+) {
+    let area = area.intersection(buffer.area);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let small = cache.get(area, cover);
+    paint_blocks(buffer, area, small);
 }
 
 /// Cells reserved for a kitty image.

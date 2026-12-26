@@ -80,6 +80,8 @@ pub struct Player<B: PlaybackBackend> {
     current: Option<Track>,
     token: u64,
     position: Duration,
+    /// Counts successful seeks so MPRIS can announce even short jumps.
+    seek_count: u64,
     duration: Option<Duration>,
     volume: u8,
     muted: bool,
@@ -101,6 +103,7 @@ impl<B: PlaybackBackend> Player<B> {
             current: None,
             token: 0,
             position: Duration::ZERO,
+            seek_count: 0,
             duration: None,
             volume: volume.min(100),
             muted: false,
@@ -140,6 +143,11 @@ impl<B: PlaybackBackend> Player<B> {
 
     pub fn position(&self) -> Duration {
         self.position
+    }
+
+    /// Incremented by every successful seek (including relative seeks).
+    pub fn seek_count(&self) -> u64 {
+        self.seek_count
     }
 
     pub fn duration(&self) -> Option<Duration> {
@@ -189,8 +197,28 @@ impl<B: PlaybackBackend> Player<B> {
         true
     }
 
+    /// Sets the repeat mode directly. Returns true when it changed.
+    pub fn set_repeat(&mut self, repeat: Repeat) -> bool {
+        if self.repeat == repeat {
+            return false;
+        }
+        self.repeat = repeat;
+        self.refresh_if_active();
+        true
+    }
+
     pub fn toggle_shuffle(&mut self) -> bool {
         let on = !self.queue.shuffled();
+        self.queue.set_shuffle(on);
+        self.refresh_if_active();
+        true
+    }
+
+    /// Turns shuffle on or off directly. Returns true when it changed.
+    pub fn set_shuffle(&mut self, on: bool) -> bool {
+        if self.queue.shuffled() == on {
+            return false;
+        }
         self.queue.set_shuffle(on);
         self.refresh_if_active();
         true
@@ -433,6 +461,7 @@ impl<B: PlaybackBackend> Player<B> {
         match self.backend.seek(position) {
             Ok(()) => {
                 self.position = position;
+                self.seek_count = self.seek_count.wrapping_add(1);
                 true
             }
             Err(error) => {
@@ -469,6 +498,16 @@ impl<B: PlaybackBackend> Player<B> {
         self.apply_volume()
     }
 
+    /// Sets mute directly. Returns true when it changed.
+    pub fn set_muted(&mut self, muted: bool) -> bool {
+        if self.muted == muted {
+            return false;
+        }
+        self.muted = muted;
+        self.apply_volume();
+        true
+    }
+
     fn apply_volume(&mut self) -> bool {
         match self.backend.set_volume(self.effective_volume()) {
             Ok(()) => true,
@@ -495,9 +534,19 @@ impl<B: PlaybackBackend> Player<B> {
 
     /// Drains backend events and refreshes the playback clock.
     pub fn poll(&mut self) -> bool {
+        self.poll_detailed().0
+    }
+
+    /// Like [`poll`](Self::poll), also reporting whether anything besides the
+    /// continuously advancing playback clock changed. Rendering can wait for
+    /// its animation interval for clock-only updates.
+    pub(crate) fn poll_detailed(&mut self) -> (bool, bool) {
         let mut changed = false;
+        let mut visual = false;
         for event in self.backend.poll() {
-            changed |= self.handle_event(event);
+            let event_changed = self.handle_event(event);
+            changed |= event_changed;
+            visual |= event_changed;
         }
 
         if matches!(
@@ -513,10 +562,11 @@ impl<B: PlaybackBackend> Player<B> {
                 if !duration.is_zero() && self.duration != Some(duration) {
                     self.duration = Some(duration);
                     changed = true;
+                    visual = true;
                 }
             }
         }
-        changed
+        (changed, visual)
     }
 
     pub fn handle_event(&mut self, event: BackendEvent) -> bool {
@@ -928,6 +978,56 @@ mod tests {
             player.backend().last_command(),
             Some(&FakeCommand::Volume(70))
         );
+    }
+
+    #[test]
+    fn exact_setters_report_changes_once() {
+        let mut player = playing_player(2);
+        assert!(!player.set_repeat(Repeat::Off));
+        assert!(player.set_repeat(Repeat::All));
+        assert!(!player.set_repeat(Repeat::All));
+        assert_eq!(player.repeat(), Repeat::All);
+
+        assert!(!player.set_shuffle(false));
+        assert!(player.set_shuffle(true));
+        assert!(player.queue().shuffled());
+        assert!(!player.set_shuffle(true));
+        assert!(player.set_shuffle(false));
+        assert!(!player.queue().shuffled());
+
+        assert!(!player.set_muted(false));
+        assert!(player.set_muted(true));
+        assert_eq!(player.effective_volume(), 0);
+        assert!(!player.set_muted(true));
+        assert!(player.set_muted(false));
+        assert!(!player.set_muted(false));
+        assert_eq!(player.effective_volume(), 70);
+    }
+
+    #[test]
+    fn seek_count_tracks_successful_seeks_only() {
+        let mut player = player(1);
+        assert_eq!(player.seek_count(), 0);
+        assert!(!player.seek_to(Duration::from_secs(5)));
+        assert_eq!(player.seek_count(), 0, "nothing is playing");
+
+        let mut player = playing_player(1);
+        assert!(player.seek_to(Duration::from_secs(5)));
+        assert!(player.seek_relative(5));
+        assert_eq!(player.position(), Duration::from_secs(10));
+        assert_eq!(player.seek_count(), 2);
+        assert!(player.seek_relative(500));
+        assert_eq!(
+            player.position(),
+            Duration::from_secs(60),
+            "clamped to duration"
+        );
+        assert_eq!(player.seek_count(), 3);
+
+        player.backend_mut().fail_with = Some("seek failed".into());
+        assert!(player.seek_to(Duration::from_secs(1)));
+        assert!(matches!(player.state(), PlaybackState::Error(_)));
+        assert_eq!(player.seek_count(), 3, "failed seeks do not count");
     }
 
     #[test]

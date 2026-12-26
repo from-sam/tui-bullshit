@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -111,9 +111,8 @@ fn disk_cache_dir() -> Option<PathBuf> {
 }
 
 /// Reads a fresh stream URL from the on-disk cache, if present and within TTL.
-fn disk_cache_get(video_id: &str, ttl: Duration) -> Option<String> {
-    let dir = disk_cache_dir()?;
-    let path = dir.join(video_id);
+fn disk_cache_get(dir: Option<&Path>, video_id: &str, ttl: Duration) -> Option<String> {
+    let path = dir?.join(video_id);
     let data = fs::read_to_string(&path).ok()?;
     let mut lines = data.lines();
     let timestamp_millis = lines.next()?.parse::<u64>().ok()?;
@@ -131,11 +130,11 @@ fn disk_cache_get(video_id: &str, ttl: Duration) -> Option<String> {
 }
 
 /// Writes a resolved stream URL to the on-disk cache.
-fn disk_cache_put(video_id: &str, url: &str) {
-    let Some(dir) = disk_cache_dir() else {
+fn disk_cache_put(dir: Option<&Path>, video_id: &str, url: &str) {
+    let Some(dir) = dir else {
         return;
     };
-    let _ = fs::create_dir_all(&dir);
+    let _ = fs::create_dir_all(dir);
     let path = dir.join(video_id);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -146,8 +145,8 @@ fn disk_cache_put(video_id: &str, url: &str) {
 }
 
 /// Removes a stream URL from the on-disk cache.
-fn disk_cache_delete(video_id: &str) {
-    let Some(dir) = disk_cache_dir() else {
+fn disk_cache_delete(dir: Option<&Path>, video_id: &str) {
+    let Some(dir) = dir else {
         return;
     };
     let _ = fs::remove_file(dir.join(video_id));
@@ -171,6 +170,8 @@ struct Shared {
     inner: Mutex<Inner>,
     wake: Condvar,
     ttl: Duration,
+    /// None disables persistence (used by tests to stay off the real cache).
+    disk_dir: Option<PathBuf>,
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, Inner> {
@@ -184,10 +185,19 @@ pub struct Prefetcher {
 
 impl Prefetcher {
     pub fn spawn(resolver: impl StreamResolver, ttl: Duration) -> Self {
+        Self::spawn_with_cache(resolver, ttl, disk_cache_dir())
+    }
+
+    fn spawn_with_cache(
+        resolver: impl StreamResolver,
+        ttl: Duration,
+        disk_dir: Option<PathBuf>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner::default()),
             wake: Condvar::new(),
             ttl,
+            disk_dir,
         });
         let resolver = Arc::new(resolver);
         // Resolve several upcoming tracks in parallel so skipping feels instant.
@@ -230,13 +240,13 @@ impl Prefetcher {
             .get(video_id)
             .filter(|resolved| resolved.at.elapsed() < ttl)
             .map(|resolved| resolved.url.clone())
-            .or_else(|| disk_cache_get(video_id, ttl))
+            .or_else(|| disk_cache_get(self.shared.disk_dir.as_deref(), video_id, ttl))
     }
 
     /// Drops a URL that turned out not to work.
     pub fn forget(&self, video_id: &str) {
         lock(&self.shared).cache.remove(video_id);
-        disk_cache_delete(video_id);
+        disk_cache_delete(self.shared.disk_dir.as_deref(), video_id);
     }
 }
 
@@ -284,7 +294,7 @@ fn run(shared: &Shared, resolver: &impl StreamResolver) {
             );
             prune(&mut inner, shared.ttl);
             // Persist to disk so cold starts skip re-resolution on restart.
-            disk_cache_put(&id_for_disk, &url);
+            disk_cache_put(shared.disk_dir.as_deref(), &id_for_disk, &url);
         }
     }
 }
@@ -325,16 +335,14 @@ mod tests {
     }
 
     fn prefetcher(ttl: Duration) -> (Prefetcher, Arc<Mutex<Vec<String>>>) {
-        // Clear the on-disk cache so parallel tests don't pollute each other.
-        if let Some(dir) = disk_cache_dir() {
-            let _ = fs::remove_dir_all(&dir);
-        }
+        // Keep tests off the real on-disk cache so parallel runs stay isolated
+        // and never touch the user's cache.
         let calls = Arc::new(Mutex::new(Vec::new()));
         let resolver = Recording {
             calls: Arc::clone(&calls),
             fail: "bad",
         };
-        (Prefetcher::spawn(resolver, ttl), calls)
+        (Prefetcher::spawn_with_cache(resolver, ttl, None), calls)
     }
 
     fn wait_until(condition: impl Fn() -> bool) {
@@ -391,6 +399,29 @@ mod tests {
         prefetcher.want(&["a"]);
         wait_until(|| prefetcher.get("a").is_some());
         assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn disk_cache_round_trips_in_a_given_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("ytm-tui-prefetch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        disk_cache_put(Some(&dir), "abc", "https://example.test/abc");
+        assert_eq!(
+            disk_cache_get(Some(&dir), "abc", Duration::from_secs(60)).as_deref(),
+            Some("https://example.test/abc")
+        );
+        disk_cache_delete(Some(&dir), "abc");
+        assert_eq!(
+            disk_cache_get(Some(&dir), "abc", Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(
+            disk_cache_get(None, "abc", Duration::from_secs(60)),
+            None,
+            "disabled cache is a no-op"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

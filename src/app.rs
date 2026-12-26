@@ -3,16 +3,23 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::art::{ArtFetcher, Cover, Slot};
+use crate::art::{cover_key_matches, ArtFetcher, BlockArtCache, Cover, Slot};
 use crate::backend::PlaybackBackend;
 use crate::lyrics::{Lyrics, LyricsFetcher, LyricsQuery, LyricsReply};
+use crate::mpris::{track_path, MprisCommand, MprisService};
+use crate::notify::Notifier;
 use crate::player::{PlaybackState, Player, Repeat, SEEK_STEP_SECS, VOLUME_STEP};
+use crate::scrobble::{LastFmScrobbler, ScrobbleEvent, ScrobbleTracker};
 use crate::track::{Collection, Track};
 use crate::ytm::worker::{Reply, ServiceWorker};
-use crate::ytm::{parse, SearchFilter};
-use std::cell::Cell;
+use crate::ytm::{parse, video_id_from_input, SearchFilter};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long a now-playing notification waits for the display cover to load
+/// before it is sent without artwork.
+const NOTIFICATION_ART_WAIT: Duration = Duration::from_secs(3);
 
 /// One-line key hints shown in the footer. Kept here so the UI and `--list-keys`
 /// cannot drift apart.
@@ -63,18 +70,36 @@ pub const HELP_LINES: &[(&str, &str)] = &[
     ("↑ / +", "Volume up 5%"),
     ("↓ / -", "Volume down 5%"),
     ("m", "Toggle mute"),
-    ("enter", "Play the highlighted queue entry (seek to a line in lyrics)"),
-    ("j / k", "Move the queue highlight down / up (scroll in lyrics)"),
-    ("g / G", "Jump to the first / last queue entry (g re-centres lyrics)"),
+    (
+        "enter",
+        "Play the highlighted queue entry (seek to a line in lyrics)",
+    ),
+    (
+        "j / k",
+        "Move the queue highlight down / up (scroll in lyrics)",
+    ),
+    (
+        "g / G",
+        "Jump to the first / last queue entry (g re-centres lyrics)",
+    ),
     ("tab / L", "Switch between the queue and the lyrics"),
     ("r", "Retry the current track after an error"),
     ("z", "Toggle shuffle"),
     ("x", "Repeat: off, all, one"),
     ("R", "Toggle autoplay radio when the queue runs out"),
     ("/", "Search YouTube Music (enter runs it, esc cancels)"),
-    ("a", "In search results: add the highlighted track to the queue"),
-    ("tab", "In search: switch filter between songs, albums and artists"),
-    ("enter", "In album/artist results: open it; esc goes back to the list"),
+    (
+        "a",
+        "In search results: add the highlighted track to the queue",
+    ),
+    (
+        "tab",
+        "In search: switch filter between songs, albums and artists",
+    ),
+    (
+        "enter",
+        "In album/artist results: open it; esc goes back to the list",
+    ),
     ("?", "Toggle this help"),
     ("q", "Quit"),
 ];
@@ -204,6 +229,15 @@ impl SearchState {
     }
 }
 
+struct PendingNotification {
+    token: u64,
+    video_id: String,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    deadline: Instant,
+}
+
 pub struct App<B: PlaybackBackend> {
     pub player: Player<B>,
     pub selected: usize,
@@ -238,6 +272,14 @@ pub struct App<B: PlaybackBackend> {
     pub kitty: bool,
     /// Where the last frame left room for a kitty image.
     pub art_slot: Cell<Option<Slot>>,
+    /// Last resized half-block cover, reused across redraws.
+    pub(crate) block_art: RefCell<BlockArtCache>,
+    mpris: Option<MprisService>,
+    notifier: Option<Notifier>,
+    scrobbler: Option<LastFmScrobbler>,
+    scrobble_tracker: ScrobbleTracker,
+    last_notified_error: Option<String>,
+    pending_notification: Option<PendingNotification>,
 }
 
 impl<B: PlaybackBackend> App<B> {
@@ -268,7 +310,38 @@ impl<B: PlaybackBackend> App<B> {
             cover: None,
             kitty: false,
             art_slot: Cell::new(None),
+            block_art: RefCell::new(BlockArtCache::default()),
+            mpris: None,
+            notifier: None,
+            scrobbler: None,
+            scrobble_tracker: ScrobbleTracker::default(),
+            last_notified_error: None,
+            pending_notification: None,
         }
+    }
+
+    /// Publishes playback state and accepts remote control over MPRIS.
+    pub fn with_mpris(mut self, service: MprisService) -> Self {
+        self.mpris = Some(service);
+        self
+    }
+
+    /// Sends desktop notifications for track changes and playback errors.
+    pub fn with_notifier(mut self, notifier: Notifier) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// Enables Last.fm now-playing updates and scrobbling.
+    pub fn with_scrobbler(mut self, scrobbler: LastFmScrobbler) -> Self {
+        self.scrobbler = Some(scrobbler);
+        self
+    }
+
+    /// True while an MPRIS service is attached. The event loop polls a little
+    /// more often so remote commands stay responsive while idle or paused.
+    pub fn mpris_active(&self) -> bool {
+        self.mpris.is_some()
     }
 
     /// Enables cover art by attaching a fetcher.
@@ -290,12 +363,12 @@ impl<B: PlaybackBackend> App<B> {
         let current = self.player.current().into_iter();
         for track in current.chain(self.player.queue().upcoming(1)) {
             let lacking = track.art.as_deref().map_or(true, parse::is_video_thumbnail);
+            let video_id = track.source.video_id();
             if lacking
                 && track.artist != crate::track::UNKNOWN_ARTIST
-                && self
-                    .covers_requested
-                    .insert(track.source.video_id().to_string())
+                && !self.covers_requested.contains(video_id)
             {
+                self.covers_requested.insert(video_id.to_string());
                 worker.submit_cover(track);
             }
         }
@@ -303,20 +376,20 @@ impl<B: PlaybackBackend> App<B> {
 
     /// Returns true when the displayed cover changed.
     fn update_art(&mut self) -> bool {
-        let Some(art) = self.art.as_mut() else {
-            return false;
-        };
-        let previous_key = self.cover.as_ref().map(|c| c.key.clone());
-        self.cover = self
-            .player
-            .current()
-            .and_then(|track| {
-                let looked_up = self.worker.is_none()
-                    || self.details_done.contains(track.source.video_id());
+        let next = {
+            let Some(art) = self.art.as_mut() else {
+                return false;
+            };
+            self.player.current().and_then(|track| {
+                let looked_up =
+                    self.worker.is_none() || self.details_done.contains(track.source.video_id());
                 art.get(track, looked_up)
-            });
-        let new_key = self.cover.as_ref().map(|c| c.key.clone());
-        previous_key != new_key
+            })
+        };
+        let changed =
+            self.cover.as_ref().map(|c| c.key.as_str()) != next.as_ref().map(|c| c.key.as_str());
+        self.cover = next;
+        changed
     }
 
     /// Asks for related tracks once the last queued one is on, so they are
@@ -334,8 +407,10 @@ impl<B: PlaybackBackend> App<B> {
         let Some(track) = self.player.current() else {
             return;
         };
-        let seed = track.source.video_id().to_string();
-        if self.radio_requested.insert(seed.clone()) {
+        let video_id = track.source.video_id();
+        if !self.radio_requested.contains(video_id) {
+            let seed = video_id.to_string();
+            self.radio_requested.insert(seed.clone());
             worker.submit_radio(seed);
         }
     }
@@ -417,13 +492,16 @@ impl<B: PlaybackBackend> App<B> {
     }
 
     /// Called on every event-loop tick: drains backend events and keeps the
-    /// queue highlight following automatic track changes.
+    /// queue highlight following automatic track changes. Returns true when
+    /// something worth an immediate redraw changed (pure clock advances are
+    /// left to the event loop's animation interval).
     pub fn tick(&mut self) -> bool {
         self.frame = self.frame.wrapping_add(1);
         let worker_changed = self.poll_worker();
         self.request_missing_details();
         let lyrics_changed = self.update_lyrics();
-        let player_changed = self.player.poll();
+        let (_, player_changed) = self.player.poll_detailed();
+        let mpris_changed = self.poll_mpris();
         self.request_radio();
         self.request_covers();
         let art_changed = self.update_art();
@@ -435,7 +513,279 @@ impl<B: PlaybackBackend> App<B> {
                 self.selected = index;
             }
         }
-        worker_changed || lyrics_changed || player_changed || art_changed || selection_changed
+        let published = self.publish_mpris();
+        self.update_integrations();
+        self.flush_pending_notification();
+        worker_changed
+            || lyrics_changed
+            || player_changed
+            || mpris_changed
+            || published
+            || art_changed
+            || selection_changed
+    }
+
+    // -- MPRIS, notifications and scrobbling -----------------------------
+
+    fn poll_mpris(&mut self) -> bool {
+        let commands = match self.mpris.as_ref() {
+            Some(service) => service.poll_commands(),
+            None => return false,
+        };
+        let mut changed = false;
+        for command in commands {
+            changed |= self.handle_mpris_command(command);
+        }
+        changed
+    }
+
+    /// Applies one remote MPRIS request. Returns true when something changed.
+    pub fn handle_mpris_command(&mut self, command: MprisCommand) -> bool {
+        match command {
+            MprisCommand::Next => {
+                let handled = self.player.next();
+                self.sync_selection();
+                handled
+            }
+            MprisCommand::Previous => {
+                let handled = self.player.previous();
+                self.sync_selection();
+                handled
+            }
+            MprisCommand::Pause => self.player.pause(),
+            MprisCommand::PlayPause => self.player.toggle_pause(),
+            MprisCommand::Stop => self.player.stop(),
+            MprisCommand::Play => {
+                let handled = self.player.play();
+                self.sync_selection();
+                handled
+            }
+            MprisCommand::Seek(offset_us) => {
+                let current_us = self.player.position().as_micros().min(i64::MAX as u128) as i128;
+                let target_us = (current_us + i128::from(offset_us)).max(0);
+                let target = Duration::from_micros(target_us.min(u64::MAX as i128) as u64);
+                self.player.seek_to(target)
+            }
+            MprisCommand::SetPosition {
+                track_id,
+                position_us,
+            } => {
+                if position_us < 0 {
+                    return false;
+                }
+                let Some(track) = self.player.current() else {
+                    return false;
+                };
+                if track_id != track_path(track.source.video_id()) {
+                    return false;
+                }
+                self.player
+                    .seek_to(Duration::from_micros(position_us as u64))
+            }
+            MprisCommand::OpenUri(uri) => {
+                let Some(video_id) = video_id_from_input(&uri) else {
+                    return false;
+                };
+                let index = self.player.queue().len();
+                self.player.queue_mut().push(Track::placeholder(&video_id));
+                let handled = self.player.play_index(index);
+                self.sync_selection();
+                handled
+            }
+            MprisCommand::Quit => {
+                self.should_quit = true;
+                true
+            }
+            MprisCommand::Raise => false,
+            MprisCommand::SetLoopStatus(status) => {
+                let repeat = match status.as_str() {
+                    "None" => Repeat::Off,
+                    "Track" => Repeat::One,
+                    "Playlist" => Repeat::All,
+                    _ => return false,
+                };
+                self.player.set_repeat(repeat);
+                true
+            }
+            MprisCommand::SetShuffle(on) => {
+                self.player.set_shuffle(on);
+                self.sync_selection();
+                true
+            }
+            MprisCommand::SetVolume(volume) => {
+                if !volume.is_finite() {
+                    return false;
+                }
+                let volume = volume.clamp(0.0, 1.0);
+                if volume > 0.0 && self.player.muted() {
+                    self.player.set_muted(false);
+                }
+                self.player.set_volume((volume * 100.0).round() as u8);
+                true
+            }
+        }
+    }
+
+    fn publish_mpris(&mut self) -> bool {
+        let Some(service) = self.mpris.as_mut() else {
+            return false;
+        };
+        service.publish_player(&self.player)
+    }
+
+    fn track_metadata_ready(&self) -> bool {
+        let Some(track) = self.player.current() else {
+            return true;
+        };
+        self.worker.is_none()
+            || !track.needs_details()
+            || self.details_done.contains(track.source.video_id())
+    }
+
+    fn update_integrations(&mut self) {
+        if self.notifier.is_none() && self.scrobbler.is_none() {
+            return;
+        }
+        let ready = self.track_metadata_ready();
+        let events = self
+            .scrobble_tracker
+            .update(&self.player, SystemTime::now(), ready);
+        for event in events {
+            match event {
+                ScrobbleEvent::NowPlaying(now_playing) => {
+                    if self.notifier.is_some() {
+                        self.send_now_playing_notification(
+                            &now_playing.title,
+                            &now_playing.artist,
+                            now_playing.album.as_deref(),
+                        );
+                    }
+                    if let Some(scrobbler) = &self.scrobbler {
+                        scrobbler.now_playing(now_playing);
+                    }
+                }
+                ScrobbleEvent::Scrobble(scrobble) => {
+                    if let Some(scrobbler) = &self.scrobbler {
+                        scrobbler.scrobble(scrobble);
+                    }
+                }
+            }
+        }
+        if let Some(notifier) = &self.notifier {
+            match self.player.state() {
+                PlaybackState::Error(message) => {
+                    if self.last_notified_error.as_deref() != Some(message.as_str()) {
+                        notifier.error(message);
+                        self.last_notified_error = Some(message.clone());
+                        self.pending_notification = None;
+                    }
+                }
+                _ => self.last_notified_error = None,
+            }
+        }
+    }
+
+    /// Sends a now-playing notification with the displayed cover immediately,
+    /// or waits for that cover to finish loading before sending it.
+    fn send_now_playing_notification(&mut self, title: &str, artist: &str, album: Option<&str>) {
+        if self.notifier.is_none() {
+            return;
+        }
+        let Some(track) = self.player.current() else {
+            if let Some(notifier) = &self.notifier {
+                notifier.now_playing(title, artist, album, None);
+            }
+            return;
+        };
+        if self.art.is_none() {
+            if let Some(notifier) = &self.notifier {
+                notifier.now_playing(title, artist, album, None);
+            }
+            self.pending_notification = None;
+            return;
+        }
+        if self
+            .cover
+            .as_ref()
+            .is_some_and(|cover| cover_key_matches(track, &cover.key))
+        {
+            if let Some(notifier) = &self.notifier {
+                notifier.now_playing(title, artist, album, self.cover.as_ref());
+            }
+            self.pending_notification = None;
+            return;
+        }
+        self.pending_notification = Some(PendingNotification {
+            token: self.player.token(),
+            video_id: track.source.video_id().to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.map(str::to_string),
+            deadline: Instant::now() + NOTIFICATION_ART_WAIT,
+        });
+    }
+
+    fn flush_pending_notification(&mut self) {
+        let Some(pending) = self.pending_notification.as_ref() else {
+            return;
+        };
+        let same_track = self.player.current().is_some_and(|track| {
+            self.player.token() == pending.token
+                && track.source.video_id() == pending.video_id
+                && self.player.state().is_active()
+        });
+        if !same_track {
+            self.pending_notification = None;
+            return;
+        }
+        let track = self.player.current().expect("track checked above");
+        let looked_up =
+            self.worker.is_none() || self.details_done.contains(track.source.video_id());
+        let art_ready = self.art.is_some()
+            && self
+                .cover
+                .as_ref()
+                .is_some_and(|cover| cover_key_matches(track, &cover.key));
+        let art_finished = self.art.is_none()
+            || art_ready
+            || self
+                .art
+                .as_ref()
+                .is_some_and(|art| art.cover_failed(track, looked_up));
+        let expired = Instant::now() >= pending.deadline;
+        if !art_finished && !expired {
+            return;
+        }
+        let pending = self
+            .pending_notification
+            .take()
+            .expect("pending checked above");
+        let cover = if art_ready { self.cover.as_ref() } else { None };
+        if let Some(notifier) = &self.notifier {
+            notifier.now_playing(
+                &pending.title,
+                &pending.artist,
+                pending.album.as_deref(),
+                cover,
+            );
+        }
+    }
+
+    /// Stops playback and lets pending scrobbles finish before the process exits.
+    pub fn shutdown(&mut self) {
+        if self.notifier.is_some() || self.scrobbler.is_some() {
+            // Capture progress since the last tick before finalizing.
+            self.update_integrations();
+        }
+        if let Some(scrobble) = self.scrobble_tracker.finish() {
+            if let Some(scrobbler) = &self.scrobbler {
+                scrobbler.scrobble(scrobble);
+            }
+        }
+        self.player.shutdown();
+        if let Some(scrobbler) = &self.scrobbler {
+            scrobbler.flush(Duration::from_secs(2));
+        }
     }
 
     /// Handles one key press. Returns true when the key was consumed.
@@ -645,29 +995,33 @@ impl<B: PlaybackBackend> App<B> {
         let Some(track) = self.player.current() else {
             return changed;
         };
-        let video_id = track.source.video_id().to_string();
-        if self.lyrics.video_id.as_deref() == Some(video_id.as_str()) {
+        let video_id = track.source.video_id();
+        if self.lyrics.video_id.as_deref() == Some(video_id) {
             return changed;
         }
         // Without an artist the lookups are guesses; wait for track details.
-        if track.needs_details() && track.artist == crate::track::UNKNOWN_ARTIST && self.worker.is_some()
+        if track.needs_details()
+            && track.artist == crate::track::UNKNOWN_ARTIST
+            && self.worker.is_some()
         {
             return changed;
         }
 
-        if let Some(lyrics) = self.lyrics_cache.get(&video_id) {
+        if let Some(lyrics) = self.lyrics_cache.get(video_id) {
             let lyrics = lyrics.clone();
-            self.lyrics.reset(video_id, LyricsStatus::Idle, 0);
+            self.lyrics
+                .reset(video_id.to_string(), LyricsStatus::Idle, 0);
             self.lyrics.lyrics = Some(lyrics);
             return true;
         }
-        if self.lyrics_missing.contains(&video_id) {
-            self.lyrics.reset(video_id, LyricsStatus::NotFound, 0);
+        if self.lyrics_missing.contains(video_id) {
+            self.lyrics
+                .reset(video_id.to_string(), LyricsStatus::NotFound, 0);
             return true;
         }
         let query = LyricsQuery::from_track(track);
         let waiting = match &self.lyrics_fetcher {
-            Some(fetcher) => fetcher.request(&video_id, &query),
+            Some(fetcher) => fetcher.request(video_id, &query),
             None => return changed,
         };
         let status = if waiting == 0 {
@@ -675,7 +1029,7 @@ impl<B: PlaybackBackend> App<B> {
         } else {
             LyricsStatus::Loading
         };
-        self.lyrics.reset(video_id, status, waiting);
+        self.lyrics.reset(video_id.to_string(), status, waiting);
         true
     }
 
@@ -696,7 +1050,10 @@ impl<B: PlaybackBackend> App<B> {
                 }
             }
             Ok(None) => {}
-            Err(error) => self.lyrics.errors.push(format!("{}: {error}", reply.provider)),
+            Err(error) => self
+                .lyrics
+                .errors
+                .push(format!("{}: {error}", reply.provider)),
         }
 
         if self.lyrics.waiting > 0 {
@@ -933,21 +1290,24 @@ impl<B: PlaybackBackend> App<B> {
         };
         // Covers are only looked up for what is on or about to be, so a long
         // queue does not hold up searches.
-        let soon: Vec<&str> = self
+        let current_soon = self
             .player
             .current()
-            .into_iter()
-            .chain(self.player.queue().upcoming(1))
             .filter(|track| track.art.is_none())
-            .map(|track| track.source.video_id())
-            .collect();
+            .map(|track| track.source.video_id());
+        let next_soon = self
+            .player
+            .queue()
+            .upcoming(1)
+            .first()
+            .filter(|track| track.art.is_none())
+            .map(|track| track.source.video_id());
         for track in self.player.queue().tracks() {
-            if (track.needs_details() || soon.contains(&track.source.video_id()))
-                && self
-                    .details_requested
-                    .insert(track.source.video_id().to_string())
-            {
-                worker.submit_details(track.source.video_id());
+            let video_id = track.source.video_id();
+            let soon = current_soon == Some(video_id) || next_soon == Some(video_id);
+            if (track.needs_details() || soon) && !self.details_requested.contains(video_id) {
+                self.details_requested.insert(video_id.to_string());
+                worker.submit_details(video_id);
             }
         }
     }
@@ -1071,7 +1431,10 @@ mod tests {
     fn wait_for_results(app: &mut App<FakeBackend>) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while app.search.status == SearchStatus::Searching {
-            assert!(std::time::Instant::now() < deadline, "search never finished");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "search never finished"
+            );
             std::thread::sleep(Duration::from_millis(5));
             app.tick();
         }
@@ -1303,6 +1666,120 @@ mod tests {
     }
 
     #[test]
+    fn mpris_transport_commands_drive_the_player() {
+        let mut app = make_app(3);
+        assert!(app.handle_mpris_command(MprisCommand::Play));
+        assert_eq!(app.player.state(), &PlaybackState::Loading);
+        let token = app.player.token();
+        app.player.backend_mut().emit_started(token);
+        app.tick();
+        assert_eq!(app.player.state(), &PlaybackState::Playing);
+
+        assert!(app.handle_mpris_command(MprisCommand::Pause));
+        assert_eq!(app.player.state(), &PlaybackState::Paused);
+        assert!(app.handle_mpris_command(MprisCommand::PlayPause));
+        assert_eq!(app.player.state(), &PlaybackState::Playing);
+
+        assert!(app.handle_mpris_command(MprisCommand::Next));
+        assert_eq!(app.player.current().unwrap().title, "Track 1");
+        assert_eq!(app.selected, 1);
+        assert!(app.handle_mpris_command(MprisCommand::Previous));
+        assert_eq!(app.player.current().unwrap().title, "Track 0");
+        assert_eq!(app.selected, 0);
+
+        assert!(app.handle_mpris_command(MprisCommand::Stop));
+        assert_eq!(app.player.state(), &PlaybackState::Stopped);
+        assert!(app.handle_mpris_command(MprisCommand::Play));
+        assert_eq!(app.player.state(), &PlaybackState::Loading);
+        let token = app.player.token();
+        app.player.backend_mut().emit_started(token);
+        app.tick();
+        assert_eq!(app.player.state(), &PlaybackState::Playing);
+
+        app.player.backend_mut().position = Duration::from_secs(20);
+        app.tick();
+        assert!(app.handle_mpris_command(MprisCommand::Seek(5_000_000)));
+        assert_eq!(app.player.position(), Duration::from_secs(25));
+        assert!(app.handle_mpris_command(MprisCommand::Seek(-30_000_000)));
+        assert_eq!(
+            app.player.position(),
+            Duration::ZERO,
+            "negative targets clamp to zero"
+        );
+
+        let wrong_track = track_path("wrongtrack1");
+        assert!(!app.handle_mpris_command(MprisCommand::SetPosition {
+            track_id: wrong_track,
+            position_us: 5_000_000,
+        }));
+        let right_track = track_path("00000000000");
+        assert!(app.handle_mpris_command(MprisCommand::SetPosition {
+            track_id: right_track.clone(),
+            position_us: 12_000_000,
+        }));
+        assert_eq!(app.player.position(), Duration::from_secs(12));
+        assert!(!app.handle_mpris_command(MprisCommand::SetPosition {
+            track_id: right_track,
+            position_us: -1,
+        }));
+        assert_eq!(app.player.position(), Duration::from_secs(12));
+
+        assert!(app.handle_mpris_command(MprisCommand::Quit));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn mpris_settings_volume_and_open_uri_work() {
+        let mut app = make_app(2);
+        assert!(app.handle_mpris_command(MprisCommand::PlayPause));
+        let token = app.player.token();
+        app.player.backend_mut().emit_started(token);
+        app.tick();
+
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.player.muted());
+        assert!(app.handle_mpris_command(MprisCommand::SetVolume(0.5)));
+        assert!(!app.player.muted(), "setting a non-zero volume unmutes");
+        assert_eq!(app.player.volume(), 50);
+        assert_eq!(app.player.effective_volume(), 50);
+        assert!(!app.handle_mpris_command(MprisCommand::SetVolume(f64::NAN)));
+        assert_eq!(app.player.volume(), 50);
+        assert!(app.handle_mpris_command(MprisCommand::SetVolume(2.0)));
+        assert_eq!(app.player.volume(), 100);
+
+        for (status, expected) in [
+            ("Track", Repeat::One),
+            ("Playlist", Repeat::All),
+            ("None", Repeat::Off),
+        ] {
+            assert!(app.handle_mpris_command(MprisCommand::SetLoopStatus(status.to_string())));
+            assert_eq!(app.player.repeat(), expected);
+        }
+        assert!(!app.handle_mpris_command(MprisCommand::SetLoopStatus("Bogus".to_string())));
+
+        assert!(app.handle_mpris_command(MprisCommand::SetShuffle(true)));
+        assert!(app.player.queue().shuffled());
+        assert!(app.handle_mpris_command(MprisCommand::SetShuffle(false)));
+        assert!(!app.player.queue().shuffled());
+
+        let before = app.player.queue().len();
+        assert!(!app.handle_mpris_command(MprisCommand::OpenUri("not a link".to_string())));
+        assert_eq!(app.player.queue().len(), before);
+        assert!(app.handle_mpris_command(MprisCommand::OpenUri(
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ".to_string()
+        )));
+        assert_eq!(app.player.queue().len(), before + 1);
+        assert_eq!(
+            app.player.current().unwrap().source.video_id(),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(app.player.state(), &PlaybackState::Loading);
+        assert_eq!(app.selected, before);
+
+        assert!(!app.handle_mpris_command(MprisCommand::Raise));
+    }
+
+    #[test]
     fn help_overlay_captures_keys_and_q_quits() {
         let mut app = make_app(1);
         app.handle_key(key(KeyCode::Char('?')));
@@ -1506,13 +1983,24 @@ mod tests {
                 })
             }
         }
-        let player = Player::new(FakeBackend::new(), vec![Track::placeholder("aaaaaaaaaaa")], 70);
+        let player = Player::new(
+            FakeBackend::new(),
+            vec![Track::placeholder("aaaaaaaaaaa")],
+            70,
+        );
         let mut app = App::new(player).with_search(ServiceWorker::spawn(Details));
         app.handle_key(key(KeyCode::Char(' ')));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while app.player.current().map_or(true, |track| track.needs_details()) {
-            assert!(std::time::Instant::now() < deadline, "details never arrived");
+        while app
+            .player
+            .current()
+            .map_or(true, |track| track.needs_details())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "details never arrived"
+            );
             std::thread::sleep(Duration::from_millis(5));
             app.tick();
         }

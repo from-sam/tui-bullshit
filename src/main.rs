@@ -23,6 +23,9 @@ use ytm_tui::ytm::client::YtmClient;
 use ytm_tui::lyrics::LyricsFetcher;
 use ytm_tui::ytm::worker::ServiceWorker;
 use ytm_tui::ytm::{video_id_from_input, MusicService};
+use ytm_tui::mpris::{self, MprisService};
+use ytm_tui::notify::{self, Notifier};
+use ytm_tui::scrobble::LastFmScrobbler;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -164,6 +167,13 @@ ENVIRONMENT:
     YTM_TUI_YTDLP      yt-dlp executable used for prefetching (default: yt-dlp)
     YTM_TUI_COOKIES    Cookie file to use instead of the default path
     YTM_TUI_ART        Cover art: kitty, blocks or off (default: detected)
+    YTM_TUI_MPRIS      Set to 0/off to disable the MPRIS D-Bus service
+    YTM_TUI_NOTIFY     Set to 0/off to disable desktop notifications
+    YTM_TUI_SCROBBLE_CONFIG  Last.fm credentials file
+                       (default: ~/.config/ytm-tui/scrobble.conf)
+    YTM_TUI_LASTFM_API_KEY, YTM_TUI_LASTFM_API_SECRET,
+    YTM_TUI_LASTFM_SESSION_KEY  Last.fm credentials; scrobbling stays off
+                       until these (or scrobble.conf) are configured
 
 REQUIREMENTS:
     mpv and yt-dlp must be installed, and mpv must be able to open an audio
@@ -268,6 +278,20 @@ fn run_tui(
     if start_with_search {
         app = app.start_in_search();
     }
+    if mpris::enabled() {
+        match MprisService::start() {
+            Ok(service) => app = app.with_mpris(service),
+            Err(error) => eprintln!("ytm-tui: MPRIS unavailable: {error}"),
+        }
+    }
+    if notify::enabled() {
+        app = app.with_notifier(Notifier::spawn());
+    }
+    match LastFmScrobbler::from_env() {
+        Ok(Some(scrobbler)) => app = app.with_scrobbler(scrobbler),
+        Ok(None) => {}
+        Err(error) => eprintln!("ytm-tui: scrobbling disabled: {error}"),
+    }
 
     enable_raw_mode().context("failed to enable raw mode")?;
     let mut stdout = io::stdout();
@@ -290,7 +314,7 @@ fn run_tui(
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, cursor::Show);
     let _ = terminal.show_cursor();
-    app.player.shutdown();
+    app.shutdown();
     result
 }
 
@@ -330,11 +354,13 @@ fn event_loop(
         }
 
         // Poll quickly while something is happening (position updates, backend
-        // events, search/lyrics spinners). When completely idle, sleep on a
-        // longer poll so the CPU can idle; input still wakes us immediately.
+        // events, search/lyrics spinners). While an MPRIS service is attached,
+        // keep the idle poll short enough that remote commands feel immediate.
+        // Otherwise sleep longer while completely idle so the CPU can rest;
+        // input still wakes us immediately.
         let timeout = if playing {
             Duration::from_millis(50)
-        } else if pending {
+        } else if pending || app.mpris_active() {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(1000)
