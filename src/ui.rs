@@ -1,44 +1,50 @@
 //! Terminal rendering. Nothing here mutates playback state.
 //!
-//! The look follows rmpc: a tab bar, a status line, cover-art pane beside a
-//! right-aligned queue list, and a thin progress line at the bottom. There are
-//! no borders and no background colour, so the terminal's own background shows
-//! through everywhere. Two inset hairlines separate the header from the body and
-//! the cover pane from the queue; neither touches the screen edge or the other.
+//! The look is deliberately minimal: no borders, no boxes and no background
+//! colour outside overlays and the selected row, so the terminal's own
+//! background shows through. A slim header carries the pane tabs and mode
+//! indicators, the body holds a now-playing column beside the queue (or
+//! lyrics), and the footer carries progress and transport information.
 
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{
     App, LyricsStatus, Mode, Pane, ResultsView, SearchStatus, HELP_LINES, SEARCH_INPUT_HINTS,
     SEARCH_RESULT_HINTS,
 };
+use crate::art::{self, Slot};
 use crate::backend::PlaybackBackend;
 use crate::lyrics::{Lyrics, Timing};
-use crate::art::{self, Slot};
 use crate::player::{PlaybackState, Repeat};
 use crate::track::{format_optional_time, format_time, Collection, Track};
 use crate::ytm::SearchFilter;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-// Palette. No background colour is ever set except on the selection bar and
-// error line, so the terminal background shows through.
-const PEACH: Color = Color::Rgb(0xf7, 0xdb, 0xb2); // accent: playing, progress, selection
-const BLACK: Color = Color::Rgb(0x00, 0x00, 0x00); // text on the selection bar
-const CREAM: Color = Color::Rgb(0xfe, 0xff, 0xbe); // primary text
-const OLIVE: Color = Color::Rgb(0x62, 0x6d, 0x58); // secondary / dim text
-const MAROON: Color = Color::Rgb(0x8c, 0x2f, 0x39); // errors
+// Palette. FG/DIM/ACCENT and the selection colours come from the kitty theme;
+// SURFACE/FAINT/ALERT and FG also match the polybar config.
+const BLACK: Color = Color::Rgb(0x00, 0x00, 0x00); // kitty background
+const SURFACE: Color = Color::Rgb(0x12, 0x12, 0x12); // polybar box
+const FG: Color = Color::Rgb(0xd5, 0xc0, 0xa4); // kitty foreground / polybar fg
+const DIM: Color = Color::Rgb(0x95, 0x86, 0x72); // kitty color8 / inactive tab
+const FAINT: Color = Color::Rgb(0x66, 0x66, 0x66); // polybar dim
+const ACCENT: Color = Color::Rgb(0xa6, 0x65, 0x32); // kitty color5 / url_color
+const ALERT: Color = Color::Rgb(0xcc, 0x44, 0x44); // polybar alert
 
 fn base() -> Style {
-    Style::default().fg(CREAM)
+    Style::default().fg(FG)
 }
 
 fn dim() -> Style {
-    Style::default().fg(OLIVE)
+    Style::default().fg(DIM)
+}
+
+fn faint() -> Style {
+    Style::default().fg(FAINT)
 }
 
 fn bold() -> Style {
@@ -46,58 +52,58 @@ fn bold() -> Style {
 }
 
 fn accent() -> Style {
-    Style::default().fg(PEACH)
+    Style::default().fg(ACCENT)
 }
 
 fn error() -> Style {
-    Style::default().fg(CREAM).bg(MAROON)
+    Style::default().fg(ALERT).add_modifier(Modifier::BOLD)
 }
 
-/// Peach bar with black text: the cursor row and the active tab.
+/// Warm bar with black text: the selected row in lists.
 fn selected() -> Style {
-    Style::default().fg(BLACK).bg(PEACH)
+    Style::default().fg(BLACK).bg(DIM)
 }
 
-/// Cover-art placeholder, shown while there is no artwork.
-const NOTE: [&str; 8] = [
-    "    ▄▄▄▄▄▄▄▄▄▄▄▄▄",
-    "    ███▀▀▀▀▀▀▀███",
-    "    ███       ███",
-    "    ███       ███",
-    "    ███       ███",
-    "▄▄▄ ███   ▄▄▄ ███",
-    "█████▀▀  █████▀▀ ",
-    "▀███▀    ▀███▀   ",
-];
+/// Dark box background for overlays, matching polybar's boxed modules.
+fn panel() -> Style {
+    Style::default().fg(FG).bg(SURFACE)
+}
+
+/// Active tabs are accent and underlined; inactive ones recede.
+fn tab_style(active: bool) -> Style {
+    if active {
+        accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        dim()
+    }
+}
 
 pub fn draw<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>) {
     app.art_slot.set(None);
     let area = frame.area();
+    let inset = if area.width >= 20 { 2 } else { 0 };
     let inner = area.inner(Margin {
-        horizontal: 1,
+        horizontal: inset,
         vertical: 0,
     });
 
-    // The bottom row only exists while there is an error or notice to show.
-    let bottom = bottom_line(app);
+    let message = bottom_line(app);
     let rows = Layout::vertical([
-        Constraint::Length(1), // tabs
-        Constraint::Length(1),
-        Constraint::Length(1), // status
-        Constraint::Length(1),
-        Constraint::Min(3), // body
-        Constraint::Length(1), // progress
-        Constraint::Length(bottom.is_some() as u16), // error / notice
+        Constraint::Length(1),                        // header
+        Constraint::Length(1),                        // breathing room
+        Constraint::Min(3),                           // body
+        Constraint::Length(1),                        // progress
+        Constraint::Length(1),                        // status
+        Constraint::Length(message.is_some() as u16), // error / notice
     ])
     .split(inner);
 
-    draw_tabs(frame, app, rows[0]);
-    draw_status(frame, app, rows[2]);
-    draw_rule(frame, rows[3]);
-    draw_body(frame, app, rows[4]);
-    draw_progress(frame, app, rows[5]);
-    if let Some(line) = bottom {
-        frame.render_widget(Paragraph::new(line), rows[6]);
+    draw_header(frame, app, rows[0]);
+    draw_body(frame, app, rows[2]);
+    draw_progress(frame, app, rows[3]);
+    draw_status(frame, app, rows[4]);
+    if let Some(line) = message {
+        frame.render_widget(Paragraph::new(line), rows[5]);
     }
 
     if app.mode != Mode::Queue {
@@ -112,166 +118,89 @@ pub fn draw<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>) {
     }
 }
 
-/// Shuffle, repeat and radio indicators at the right end of the tab bar.
-fn draw_modes<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
-    let style = |on: bool| {
+/// Splits a row between left-aligned content and right-aligned content,
+/// leaving a clear gap so the two never run into each other.
+fn draw_sides(frame: &mut Frame, area: Rect, left: Line<'static>, right: Line<'static>) {
+    let right_width = line_width(&right) as u16;
+    if right_width >= area.width {
+        frame.render_widget(Paragraph::new(right), area);
+        return;
+    }
+    let gap = if area.width - right_width >= 2 { 2 } else { 0 };
+    let left_area = Rect {
+        width: area.width.saturating_sub(right_width + gap),
+        ..area
+    };
+    let right_area = Rect {
+        x: area.x + area.width - right_width,
+        width: right_width,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(left), left_area);
+    frame.render_widget(Paragraph::new(right), right_area);
+}
+
+fn line_width(line: &Line<'_>) -> usize {
+    line.spans.iter().map(Span::width).sum()
+}
+
+/// Pane tabs on the left, shuffle / repeat / radio indicators on the right.
+fn draw_header<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
+    let mut tabs = vec![Span::styled("Queue", tab_style(app.pane == Pane::Queue))];
+    if app.lyrics_enabled() {
+        tabs.push(Span::raw("   "));
+        tabs.push(Span::styled("Lyrics", tab_style(app.pane == Pane::Lyrics)));
+    }
+
+    let mode = |on: bool| {
         if on {
             accent().add_modifier(Modifier::BOLD)
         } else {
-            dim()
+            faint()
         }
     };
     let repeat = app.player.repeat();
-    let line = Line::from(vec![
-        Span::styled("⇄", style(app.player.queue().shuffled())),
+    let modes = Line::from(vec![
+        Span::styled("⇄", mode(app.player.queue().shuffled())),
         Span::raw("  "),
         Span::styled(
             if repeat == Repeat::One { "↻1" } else { "↻" },
-            style(repeat != Repeat::Off),
+            mode(repeat != Repeat::Off),
         ),
         Span::raw("  "),
-        Span::styled("∞", style(app.radio)),
+        Span::styled("∞", mode(app.radio)),
     ]);
-    frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), area);
+
+    draw_sides(frame, area, Line::from(tabs), modes);
 }
 
-fn draw_tabs<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
-    let tab = |label: &'static str, active: bool| {
-        Span::styled(label, if active { selected() } else { dim() })
-    };
-    let mut spans = vec![tab(" Queue ", app.pane == Pane::Queue)];
-    if app.lyrics_enabled() {
-        spans.push(Span::raw(" "));
-        spans.push(tab(" Lyrics ", app.pane == Pane::Lyrics));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
-        area,
-    );
-    draw_modes(frame, app, area);
-}
-
-fn state_icon(state: &PlaybackState, frame: u64) -> String {
-    match state {
-        PlaybackState::Playing => "▶".to_string(),
-        PlaybackState::Paused => "‖".to_string(),
-        PlaybackState::Loading | PlaybackState::Buffering => {
-            SPINNER[(frame as usize / 2) % SPINNER.len()].to_string()
-        }
-        PlaybackState::Error(_) => "!".to_string(),
-        _ => "■".to_string(),
-    }
-}
-
-fn draw_status<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
-    let queue = app.player.queue();
-    let position = queue
-        .current_index()
-        .map(|index| (index + 1).to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let (total, unknown) = queue.total_duration();
-    let plus = if unknown > 0 { "+" } else { "" };
-
-    let left = Line::from(vec![
-        Span::styled(
-            format!("{} ", state_icon(app.player.state(), app.frame)),
-            accent().add_modifier(Modifier::BOLD),
-        ),
-        // Padded to the longest label ("Buffering") so the rest of the line
-        // never shifts when the state changes.
-        Span::styled(format!("{:<9}", app.player.state().label()), bold()),
-        Span::styled(
-            format!(
-                "   ≡: {position} / {}  ·  {}{plus}",
-                queue.len(),
-                format_time(total)
-            ),
-            base(),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(left), area);
-
-    let volume = if app.player.muted() {
-        "vol muted".to_string()
-    } else {
-        format!("vol {}%", app.player.volume())
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(volume, dim())).alignment(Alignment::Right),
-        area,
-    );
-}
-
-/// Columns left clear at each end of the horizontal rule.
-const RULE_INSET: u16 = 2;
-
-/// Horizontal hairline under the header, short of both screen edges.
-fn draw_rule(frame: &mut Frame, area: Rect) {
-    let width = area.width.saturating_sub(RULE_INSET * 2);
-    if width == 0 || area.height == 0 {
-        return;
-    }
-    let line = Rect {
-        x: area.x + RULE_INSET,
-        width,
-        height: 1,
-        ..area
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled("─".repeat(width as usize), dim())),
-        line,
-    );
-}
-
-/// The rows the divider and the queue share: one row clear of the horizontal
-/// rule above and of the progress line below. Both use this one rectangle so the
-/// queue is exactly as tall as the vertical line.
-fn pane_span(body: Rect) -> Rect {
-    if body.height < 3 {
-        return body;
-    }
-    Rect {
-        y: body.y + 1,
-        height: body.height - 2,
-        ..body
-    }
-}
-
-/// Vertical hairline between the cover pane and the queue.
-fn draw_divider(frame: &mut Frame, line: Rect) {
-    let rows: Vec<Line> = (0..line.height)
-        .map(|_| Line::from(Span::styled("│", dim())))
-        .collect();
-    frame.render_widget(Paragraph::new(rows), line);
-}
+/// Width at which the now-playing column fits beside the list.
+const WIDE_LAYOUT: u16 = 72;
 
 fn draw_body<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
-    if area.width >= 70 {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if area.width >= WIDE_LAYOUT {
+        let side_width = ((u32::from(area.width) * 36 / 100) as u16).clamp(26, 40);
         let columns = Layout::horizontal([
-            Constraint::Percentage(40),
-            Constraint::Length(3), // gap, divider, gap
-            Constraint::Min(20),
+            Constraint::Length(side_width),
+            Constraint::Length(3), // gap, no divider
+            Constraint::Min(24),
         ])
         .split(area);
-        let span = pane_span(area);
-        draw_cover(frame, app, columns[0]);
-        draw_divider(
-            frame,
-            Rect {
-                x: columns[1].x + 1,
-                width: 1,
-                ..span
-            },
-        );
-        draw_pane(
-            frame,
-            app,
-            Rect {
-                x: columns[2].x,
-                width: columns[2].width,
-                ..span
-            },
-        );
+        draw_now_playing(frame, app, columns[0]);
+        draw_pane(frame, app, columns[2]);
+    } else if app.player.current().is_some() && area.height >= 5 {
+        // Narrow terminals trade the sidebar for a one-line now-playing strip.
+        let rows = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(area);
+        draw_compact_now_playing(frame, app, rows[0]);
+        draw_pane(frame, app, rows[2]);
     } else {
         draw_pane(frame, app, area);
     }
@@ -293,6 +222,111 @@ fn row_rect(area: Rect, row: u16) -> Rect {
     }
 }
 
+fn compact_now_playing(track: &Track, width: usize) -> Line<'static> {
+    let title = truncate(&track.title, width);
+    let used = text_width(&title);
+    let mut spans = vec![Span::styled(title, bold())];
+    let separator = "  ·  ";
+    let gap = text_width(separator);
+    if used + gap + 4 <= width {
+        spans.push(Span::styled(separator, faint()));
+        spans.push(Span::styled(
+            truncate(&track.artist, width - used - gap),
+            accent(),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn draw_compact_now_playing<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
+    let Some(track) = app.player.current() else {
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(compact_now_playing(track, area.width as usize)),
+        area,
+    );
+}
+
+/// Cover art above the current track's title, artist and album. Without
+/// artwork a small accent note stands in; without a track the column says so.
+fn draw_now_playing<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(track) = app.player.current() else {
+        let row = row_rect(area, area.height / 2);
+        frame.render_widget(
+            Paragraph::new(Span::styled("Nothing playing", dim())).alignment(Alignment::Center),
+            row,
+        );
+        return;
+    };
+
+    let width = area.width as usize;
+    let mut info: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(truncate(&track.title, width), bold())),
+        Line::from(Span::styled(truncate(&track.artist, width), accent())),
+    ];
+    if let Some(album) = track.album_line() {
+        info.push(Line::from(Span::styled(truncate(&album, width), dim())));
+    }
+    let info_height = info.len() as u16;
+
+    let current_key = app.player.current().map(art::cover_key);
+    let cover = app
+        .cover
+        .as_ref()
+        .filter(|cover| current_key.as_ref() == Some(&cover.key));
+
+    // Cells are about twice as tall as wide, so a square is 2 columns per row.
+    let room = area.height.saturating_sub(info_height + 2);
+    let rows = room.min(area.width / 2);
+    if let Some(cover) = cover.filter(|_| rows >= 4) {
+        let used = rows + 1 + info_height;
+        let top = area.y + area.height.saturating_sub(used) / 2;
+        let picture = Rect {
+            x: area.x + (area.width - rows * 2) / 2,
+            y: top,
+            width: rows * 2,
+            height: rows,
+        };
+        if app.kitty {
+            app.art_slot.set(Some(Slot {
+                x: picture.x,
+                y: picture.y,
+                cols: picture.width,
+                rows: picture.height,
+            }));
+        } else {
+            art::draw_blocks(frame.buffer_mut(), picture, &cover.image);
+        }
+        let below_y = top + rows + 1;
+        let below = Rect {
+            y: below_y,
+            height: info_height.min((area.y + area.height).saturating_sub(below_y)),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(info).alignment(Alignment::Center), below);
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if area.height >= info_height + 4 {
+        lines.push(Line::from(Span::styled("♪", accent())));
+        lines.push(Line::from(""));
+    }
+    lines.extend(info);
+    let total = lines.len() as u16;
+    let top = area.y + area.height.saturating_sub(total) / 2;
+    let target = Rect {
+        y: top,
+        height: total.min((area.y + area.height).saturating_sub(top)),
+        ..area
+    };
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), target);
+}
+
 fn draw_lyrics<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -301,13 +335,14 @@ fn draw_lyrics<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
         let (text, style) = match (&app.lyrics.status, app.player.current()) {
             (_, None) => ("Nothing playing".to_string(), dim()),
             (LyricsStatus::Loading, _) => (
-                format!("{} Searching for lyrics", SPINNER[(app.frame as usize / 2) % SPINNER.len()]),
+                format!(
+                    "{} Searching for lyrics",
+                    SPINNER[(app.frame as usize / 2) % SPINNER.len()]
+                ),
                 dim(),
             ),
             (LyricsStatus::NotFound, _) => ("No lyrics found".to_string(), dim()),
-            (LyricsStatus::Failed(error), _) => {
-                (format!("Lyrics unavailable: {error}"), dim())
-            }
+            (LyricsStatus::Failed(error), _) => (format!("Lyrics unavailable: {error}"), dim()),
             (LyricsStatus::Idle, _) => ("Looking up lyrics".to_string(), dim()),
         };
         let text = truncate(&text, area.width as usize);
@@ -333,8 +368,11 @@ fn draw_lyrics<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
     if let Some(footer) = footer {
         let note = format!("{} · {}", lyrics.source, lyrics.timing.label());
         frame.render_widget(
-            Paragraph::new(Span::styled(truncate(&note, footer.width as usize), dim()))
-                .alignment(Alignment::Right),
+            Paragraph::new(Span::styled(
+                truncate(&note, footer.width as usize),
+                faint(),
+            ))
+            .alignment(Alignment::Right),
             footer,
         );
     }
@@ -381,7 +419,11 @@ fn lyrics_row<B: PlaybackBackend>(
     width: usize,
 ) -> Line<'static> {
     let entry = &lyrics.lines[index];
-    let text = if entry.text.is_empty() { "♪" } else { entry.text.as_str() };
+    let text = if entry.text.is_empty() {
+        "♪"
+    } else {
+        entry.text.as_str()
+    };
 
     if !lyrics.is_synced() {
         return Line::from(Span::styled(truncate(text, width), base()));
@@ -406,97 +448,21 @@ fn lyrics_row<B: PlaybackBackend>(
             accent().add_modifier(Modifier::BOLD),
         ));
     }
-    let past = current.map_or(false, |line| index < line);
-    let mut style = if past { dim() } else { base() };
+    let past = current.is_some_and(|line| index < line);
+    let mut style = if past { faint() } else { base() };
     if focus == Some(index as isize) {
         style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     }
     Line::from(Span::styled(truncate(text, width), style))
 }
 
-/// Cover-art placeholder with the current track's details underneath.
-/// Placeholder art with the current track's details underneath.
-fn draw_cover<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
-    let mut info: Vec<Line> = Vec::new();
-    match app.player.current() {
-        Some(track) => {
-            info.push(Line::from(Span::styled(track.title.clone(), bold())));
-            info.push(Line::from(Span::styled(track.artist.clone(), accent())));
-            if let Some(album) = track.album_line() {
-                info.push(Line::from(Span::styled(album, dim())));
-            }
-        }
-        None => {}
-    }
-
-    // Cells are about twice as tall as wide, so a square is 2 columns per row.
-    let room = area.height.saturating_sub(info.len() as u16 + 2);
-    let rows = room.min(area.width / 2);
-    let cover = app
-        .cover
-        .as_ref()
-        .filter(|cover| app.player.current().map(art::cover_key).as_ref() == Some(&cover.key));
-    if let Some(cover) = cover.filter(|_| rows >= 4) {
-        let used = rows + 1 + info.len() as u16;
-        let top = area.y + area.height.saturating_sub(used) / 2;
-        let picture = Rect {
-            x: area.x + (area.width - rows * 2) / 2,
-            y: top,
-            width: rows * 2,
-            height: rows,
-        };
-        if app.kitty {
-            app.art_slot.set(Some(Slot {
-                x: picture.x,
-                y: picture.y,
-                cols: picture.width,
-                rows: picture.height,
-            }));
-        } else {
-            art::draw_blocks(frame.buffer_mut(), picture, &cover.image);
-        }
-        let below = Rect {
-            y: top + rows + 1,
-            height: (area.y + area.height).saturating_sub(top + rows + 1),
-            ..area
-        };
-        frame.render_widget(
-            Paragraph::new(info)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: true }),
-            below,
-        );
-        return;
-    }
-
-    let height = area.height as usize;
-    let show_art = height >= NOTE.len() + info.len() + 2;
-    let mut lines: Vec<Line> = Vec::new();
-    if show_art {
-        lines.extend(NOTE.iter().map(|row| Line::from(Span::styled(*row, accent()))));
-        lines.push(Line::from(""));
-    }
-    lines.extend(info);
-
-    let top = height.saturating_sub(lines.len()) / 2;
-    let target = Rect {
-        x: area.x,
-        y: area.y + top as u16,
-        width: area.width,
-        height: area.height.saturating_sub(top as u16),
-    };
-    frame.render_widget(
-        Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: true }),
-        target,
-    );
-}
-
 fn draw_queue<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, inner: Rect) {
     let queue = app.player.queue();
     if queue.is_empty() {
-        frame.render_widget(Paragraph::new(Span::styled("Queue is empty", dim())), inner);
+        frame.render_widget(
+            Paragraph::new(Span::styled("Queue is empty", dim())).alignment(Alignment::Center),
+            row_rect(inner, inner.height / 2),
+        );
         return;
     }
 
@@ -513,16 +479,30 @@ fn draw_queue<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, inner: Rect) 
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
-/// `Title  Artist ........ 3:33`, with the length flush right.
+/// `▶ Title  Artist ............ 3:33`, with a two-column playing gutter and
+/// the length flush right. Non-playing rows leave the gutter blank.
 fn queue_row(track: &Track, width: usize, playing: bool) -> Line<'static> {
     let length = format_optional_time(track.duration);
     let length_width = text_width(&length);
-    let room = width.saturating_sub(length_width + 1);
+    let marker = if playing { "▶ " } else { "  " };
+    let marker_style = if playing {
+        accent().add_modifier(Modifier::BOLD)
+    } else {
+        faint()
+    };
 
+    let room = width.saturating_sub(2 + length_width + 1);
     let title = truncate(&track.title, room);
     let mut used = text_width(&title);
-    let title_style = if playing { accent().add_modifier(Modifier::BOLD) } else { base() };
-    let mut spans = vec![Span::styled(title, title_style)];
+    let title_style = if playing {
+        accent().add_modifier(Modifier::BOLD)
+    } else {
+        base()
+    };
+    let mut spans = vec![
+        Span::styled(marker, marker_style),
+        Span::styled(title, title_style),
+    ];
 
     let artist_room = room.saturating_sub(used + 2);
     if artist_room >= 6 {
@@ -530,61 +510,134 @@ fn queue_row(track: &Track, width: usize, playing: bool) -> Line<'static> {
         used += 2 + text_width(&artist);
         spans.push(Span::styled(format!("  {artist}"), dim()));
     }
-    let padding = width.saturating_sub(used + length_width);
+    let padding = width.saturating_sub(2 + used + length_width);
     spans.push(Span::raw(" ".repeat(padding)));
-    spans.push(Span::styled(length, if playing { accent() } else { base() }));
+    spans.push(Span::styled(length, if playing { accent() } else { dim() }));
     Line::from(spans)
 }
 
-/// ` ───────────│ 1:05 / 3:33 │─────── `: elapsed part drawn bright.
+/// `0:42 ━━━━━━━━━━━━━━━━──────────────── 3:33`, a single slim progress line.
+/// Hidden entirely when nothing is selected.
 fn draw_progress<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
-    let width = area.width as usize;
-    let label = format!(
-        "│ {} / {} │",
-        format_time(app.player.position()),
-        format_optional_time(app.player.duration().or(app.player.current().and_then(|t| t.duration)))
-    );
-    let label_width = text_width(&label);
-    if width <= label_width {
+    if app.player.current().is_none() {
         return;
     }
-    let start = (width - label_width) / 2;
-    let filled = (app.player.progress_ratio() * width as f64).round() as usize;
-
-    let mut spans = Vec::new();
-    let mut label_chars = label.chars();
-    for column in 0..width {
-        if column >= start && column < start + label_width {
-            if let Some(c) = label_chars.next() {
-                spans.push(Span::styled(c.to_string(), base()));
-            }
-            continue;
-        }
-        let style = if column < filled { accent() } else { dim() };
-        spans.push(Span::styled("─", style));
+    let width = area.width as usize;
+    let elapsed = format_time(app.player.position());
+    let duration = format_optional_time(
+        app.player
+            .duration()
+            .or_else(|| app.player.current().and_then(|track| track.duration)),
+    );
+    let used = text_width(&elapsed) + text_width(&duration) + 4;
+    if width <= used {
+        let text = format!("{elapsed} / {duration}");
+        frame.render_widget(
+            Paragraph::new(Span::styled(truncate(&text, width), dim())),
+            area,
+        );
+        return;
     }
+
+    let bar_width = width - used;
+    let ratio = app.player.progress_ratio().clamp(0.0, 1.0);
+    let filled = (ratio * bar_width as f64).round() as usize;
+    let mut spans = vec![Span::styled(elapsed, dim()), Span::raw("  ")];
+    for column in 0..bar_width {
+        if column < filled {
+            spans.push(Span::styled("━", accent()));
+        } else {
+            spans.push(Span::styled("─", faint()));
+        }
+    }
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(duration, dim()));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn state_icon(state: &PlaybackState, frame: u64) -> String {
+    match state {
+        PlaybackState::Playing => "▶".to_string(),
+        PlaybackState::Paused => "‖".to_string(),
+        PlaybackState::Loading | PlaybackState::Buffering => {
+            SPINNER[(frame as usize / 2) % SPINNER.len()].to_string()
+        }
+        PlaybackState::Error(_) => "!".to_string(),
+        PlaybackState::Stopped | PlaybackState::Ended => "■".to_string(),
+        PlaybackState::Idle => "○".to_string(),
+    }
+}
+
+/// Bottom status row: playback state and queue facts on the left, volume on
+/// the right.
+fn draw_status<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
+    let queue = app.player.queue();
+    let state = app.player.state();
+    let state_style = if matches!(state, PlaybackState::Error(_)) {
+        error()
+    } else if matches!(state, PlaybackState::Playing) {
+        accent().add_modifier(Modifier::BOLD)
+    } else {
+        bold()
+    };
+
+    let mut left = vec![
+        Span::styled(format!("{} ", state_icon(state, app.frame)), state_style),
+        Span::styled(state.label().to_string(), state_style),
+    ];
+    let separator = || Span::styled("  ·  ", faint());
+    if queue.is_empty() {
+        left.push(separator());
+        left.push(Span::styled("queue empty", dim()));
+    } else {
+        let position = queue
+            .current_index()
+            .map(|index| (index + 1).to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let (total, unknown) = queue.total_duration();
+        let plus = if unknown > 0 { "+" } else { "" };
+        left.push(separator());
+        left.push(Span::styled(
+            format!("track {position} / {}", queue.len()),
+            dim(),
+        ));
+        left.push(separator());
+        left.push(Span::styled(
+            format!("{}{plus} total", format_time(total)),
+            dim(),
+        ));
+    }
+
+    let (volume, volume_style) = if app.player.muted() {
+        ("vol muted".to_string(), accent())
+    } else {
+        (format!("vol {}%", app.player.volume()), dim())
+    };
+    let right = Line::from(Span::styled(volume, volume_style));
+    draw_sides(frame, area, Line::from(left), right);
 }
 
 /// Error or notice for the bottom row; `None` leaves the row out entirely.
 fn bottom_line<B: PlaybackBackend>(app: &App<B>) -> Option<Line<'static>> {
     if let PlaybackState::Error(message) = app.player.state() {
-        Some(Line::from(Span::styled(
-            format!(" {message} — press r to retry "),
-            error(),
-        )))
-    } else {
-        app.notice
-            .as_ref()
-            .map(|notice| Line::from(Span::styled(notice.clone(), accent())))
+        return Some(Line::from(vec![
+            Span::styled("! ", error()),
+            Span::styled(format!("{message} — press r to retry"), error()),
+        ]));
     }
+    app.notice.as_ref().map(|notice| {
+        Line::from(vec![
+            Span::styled("· ", accent()),
+            Span::styled(notice.clone(), base()),
+        ])
+    })
 }
 
 fn hint_spans(hints: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (index, (key, label)) in hints.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled("  ", base()));
+            spans.push(Span::styled("  ", faint()));
         }
         spans.push(Span::styled(*key, bold()));
         spans.push(Span::styled(format!(" {label}"), dim()));
@@ -592,17 +645,36 @@ fn hint_spans(hints: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
     spans
 }
 
-fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
-    let popup = centered_rect(84, 80, area);
-    frame.render_widget(Clear, popup);
+fn centered_fixed(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
 
+fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) {
+    let popup = centered_fixed(
+        area,
+        area.width.saturating_sub(4).min(86),
+        area.height.saturating_sub(2).min(28),
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Block::default().style(panel()), popup);
     let inner = popup.inner(Margin {
-        horizontal: 1,
-        vertical: 0,
+        horizontal: 2,
+        vertical: 1,
     });
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     let rows = Layout::vertical([
         Constraint::Length(1), // title
+        Constraint::Length(1), // breathing room
         Constraint::Length(1), // filter
         Constraint::Length(1), // query
         Constraint::Length(1), // status
@@ -611,10 +683,13 @@ fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
     ])
     .split(inner);
     frame.render_widget(
-        Paragraph::new(Span::styled("Search YouTube Music", accent().add_modifier(Modifier::BOLD))),
+        Paragraph::new(Span::styled(
+            "Search YouTube Music",
+            accent().add_modifier(Modifier::BOLD),
+        )),
         rows[0],
     );
-    frame.render_widget(Paragraph::new(filter_line(app.search.filter)), rows[1]);
+    frame.render_widget(Paragraph::new(filter_line(app.search.filter)), rows[2]);
 
     let typing = app.mode == Mode::SearchInput;
     let cursor = if typing { "▏" } else { "" };
@@ -623,7 +698,7 @@ fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
             Span::styled("/ ", dim()),
             Span::styled(format!("{}{cursor}", app.search.query), base()),
         ])),
-        rows[2],
+        rows[3],
     );
 
     let count = app.search.visible_len();
@@ -639,7 +714,12 @@ fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
         ),
         SearchStatus::Failed(message) => (format!("Search failed: {message}"), error()),
         SearchStatus::Done if count == 0 => (
-            (if collections { "No results" } else { "No playable results" }).to_string(),
+            (if collections {
+                "No results"
+            } else {
+                "No playable results"
+            })
+            .to_string(),
             accent(),
         ),
         SearchStatus::Done => match &app.search.heading {
@@ -647,9 +727,9 @@ fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
             None => (format!("{count} results"), dim()),
         },
     };
-    frame.render_widget(Paragraph::new(Span::styled(status, style)), rows[3]);
+    frame.render_widget(Paragraph::new(Span::styled(status, style)), rows[4]);
 
-    let width = rows[4].width as usize;
+    let width = rows[5].width as usize;
     let items: Vec<ListItem> = if collections {
         app.search
             .collections
@@ -668,25 +748,24 @@ fn draw_search<B: PlaybackBackend>(frame: &mut Frame, app: &App<B>, area: Rect) 
     if count > 0 {
         state.select(Some(app.search.selected.min(count - 1)));
     }
-    frame.render_stateful_widget(list, rows[4], &mut state);
+    frame.render_stateful_widget(list, rows[5], &mut state);
 
     let hints = if typing {
         SEARCH_INPUT_HINTS
     } else {
         SEARCH_RESULT_HINTS
     };
-    frame.render_widget(Paragraph::new(Line::from(hint_spans(hints))), rows[5]);
+    frame.render_widget(Paragraph::new(Line::from(hint_spans(hints))), rows[6]);
 }
 
-/// ` Songs  Albums  Artists `, the active filter drawn as a bar.
+/// `Songs  Albums  Artists`, the active filter drawn as an accent underline.
 fn filter_line(current: SearchFilter) -> Line<'static> {
     let mut spans = Vec::new();
     for filter in SearchFilter::ALL {
         if !spans.is_empty() {
-            spans.push(Span::raw(" "));
+            spans.push(Span::raw("   "));
         }
-        let style = if filter == current { selected() } else { dim() };
-        spans.push(Span::styled(format!(" {} ", filter.label()), style));
+        spans.push(Span::styled(filter.label(), tab_style(filter == current)));
     }
     Line::from(spans)
 }
@@ -706,48 +785,42 @@ fn collection_row(collection: &Collection, width: usize) -> Line<'static> {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(78, 86, area);
+    let popup = centered_fixed(
+        area,
+        area.width.saturating_sub(4).min(80),
+        (HELP_LINES.len() as u16 + 4).min(area.height.saturating_sub(2)),
+    );
     frame.render_widget(Clear, popup);
+    frame.render_widget(Block::default().style(panel()), popup);
+    let inner = popup.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(" Key bindings", accent().add_modifier(Modifier::BOLD))),
-        Line::from(""),
-    ];
+    let width = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        "Key bindings",
+        accent().add_modifier(Modifier::BOLD),
+    ))];
     for (keys, description) in HELP_LINES {
+        let key = format!("{keys:<8}  ");
+        let key_width = text_width(&key);
+        let description = if width > key_width {
+            truncate(description, width - key_width)
+        } else {
+            String::new()
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {keys:<8}"), bold()),
-            Span::styled("  ", base()),
-            Span::styled(*description, dim()),
+            Span::styled(key, bold()),
+            Span::styled(description, dim()),
         ]));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        " Press ? or Esc to close this help.",
-        dim(),
-    )));
+    lines.push(Line::from(Span::styled("Press ? or Esc to close", faint())));
 
-    let help = Paragraph::new(lines)
-        .style(base())
-        .wrap(Wrap { trim: false });
-    frame.render_widget(help, popup);
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let side_y = (100 - percent_y) / 2;
-    let vertical = Layout::vertical([
-        Constraint::Percentage(side_y),
-        Constraint::Percentage(percent_y),
-        Constraint::Percentage(100 - side_y - percent_y),
-    ])
-    .split(area);
-    let side_x = (100 - percent_x) / 2;
-    let horizontal = Layout::horizontal([
-        Constraint::Percentage(side_x),
-        Constraint::Percentage(percent_x),
-        Constraint::Percentage(100 - side_x - percent_x),
-    ])
-    .split(vertical[1]);
-    horizontal[1]
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn text_width(text: &str) -> usize {
@@ -851,8 +924,8 @@ mod tests {
 
     #[test]
     fn search_overlay_shows_the_filter_bar_and_collection_rows() {
-        use crate::ytm::{MusicService, ServiceError};
         use crate::track::{Collection, CollectionKind};
+        use crate::ytm::{MusicService, ServiceError};
         struct Albums;
         impl MusicService for Albums {
             fn search(&self, _: &str) -> Result<Vec<Track>, ServiceError> {
@@ -878,7 +951,9 @@ mod tests {
             .with_search(ServiceWorker::spawn(Albums))
             .start_in_search();
         let screen = render(&app);
-        assert!(screen.contains("Songs") && screen.contains("Albums") && screen.contains("Artists"));
+        assert!(
+            screen.contains("Songs") && screen.contains("Albums") && screen.contains("Artists")
+        );
 
         press(&mut app, KeyCode::Tab);
         for c in "abbey".chars() {
@@ -907,71 +982,100 @@ mod tests {
     }
 
     #[test]
-    fn main_view_has_tabs_status_cover_queue_and_progress() {
-        let mut playing = track("Song", 213)
-            .with_album("Whenever You Need Somebody");
+    fn main_view_has_tabs_now_playing_queue_and_footer() {
+        let mut playing = track("Song", 213).with_album("Whenever You Need Somebody");
         playing.artist = "Rick Astley".into();
         playing.year = Some("1987".into());
         let mut app = App::new(Player::new(
             FakeBackend::new(),
             vec![playing, track("Second", 60)],
             70,
-        ));
+        ))
+        .with_lyrics(crate::lyrics::LyricsFetcher::new(Vec::new()));
         press(&mut app, KeyCode::Char(' '));
         let screen = render(&app);
 
-        assert!(screen.contains(" Queue "), "{screen}");
-        assert!(screen.contains("≡: 1 / 2"));
+        assert!(screen.contains("Queue"), "{screen}");
+        assert!(screen.contains("Lyrics"), "{screen}");
+        assert!(screen.contains("⇄") && screen.contains("↻") && screen.contains("∞"));
+        assert!(screen.contains("track 1 / 2"), "{screen}");
         assert!(screen.contains("4:33"), "queue total: {screen}");
         assert!(screen.contains("vol 70%"));
         assert!(screen.contains("Rick Astley"));
-        assert!(screen.contains("Whenever You Need Somebody · 1987"));
-        assert!(screen.contains("0:00 / 3:33"));
-        assert!(screen.contains("▄▄▄"), "cover placeholder: {screen}");
+        assert!(
+            screen.contains("Whenever You Need Somebody · 1987"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("0:00") && screen.contains("3:33"),
+            "{screen}"
+        );
+        assert!(screen.contains("▶ Song"), "playing marker: {screen}");
+        assert!(screen.contains("♪"), "art placeholder glyph: {screen}");
         // Durations are listed per row, flush right.
         assert!(screen.contains("3:33") && screen.contains("1:00"));
     }
 
     #[test]
-    fn separators_are_inset_and_touch_neither_the_edges_nor_each_other() {
-        let app = App::new(Player::new(
+    fn main_layout_is_a_clean_header_body_and_footer() {
+        let mut playing = track("Song", 213).with_album("Album");
+        playing.artist = "Rick Astley".into();
+        let mut app = App::new(Player::new(
             FakeBackend::new(),
-            vec![track("Song", 213), track("Second", 60)],
+            vec![playing, track("Second", 60)],
             70,
-        ));
+        ))
+        .with_lyrics(crate::lyrics::LyricsFetcher::new(Vec::new()));
+        press(&mut app, KeyCode::Char(' '));
         let screen = render(&app); // 100 x 30
         let rows: Vec<&str> = screen.lines().collect();
 
-        // Horizontal rule: row 3, indented from both edges.
-        assert!(rows[3].starts_with("   ─"), "{:?}", rows[3]);
-        assert!(rows[3].ends_with("─   "), "{:?}", rows[3]);
+        // Header: tabs left, mode indicators right-aligned.
+        assert!(
+            rows[0].contains("Queue") && rows[0].contains("Lyrics"),
+            "{:?}",
+            rows[0]
+        );
+        assert!(rows[0].trim_end().ends_with('∞'), "{:?}", rows[0]);
+        assert!(rows[1].trim().is_empty(), "gap under header: {:?}", rows[1]);
 
-        // Vertical line: one row clear below the rule and above the progress
-        // line, and never in the first or last column.
-        assert!(!rows[4].contains('│'), "gap under the rule: {:?}", rows[4]);
-        assert!(rows[5].contains('│'), "divider starts: {:?}", rows[5]);
-        assert!(rows[27].contains('│'), "divider ends: {:?}", rows[27]);
-        assert!(!rows[28].contains('│'), "gap above progress: {:?}", rows[28]);
+        // No borders or full-width rules anywhere.
+        assert!(!screen.contains('│') && !screen.contains('┌') && !screen.contains('└'));
 
-        // The queue spans exactly the same rows as the vertical line.
-        assert!(!rows[4].contains("Song"), "queue starts below the gap: {:?}", rows[4]);
-        assert!(rows[5].contains("Song"), "first queue row: {:?}", rows[5]);
-        assert!(rows[6].contains("Second"), "second queue row: {:?}", rows[6]);
-        for row in &rows[5..=27] {
-            assert!(!row.starts_with('│') && !row.ends_with('│'), "{row:?}");
-        }
+        // Body holds both the now-playing metadata and the queue.
+        let body = rows[2..28].join("\n");
+        assert!(
+            body.contains("Rick Astley") && body.contains("Album"),
+            "{body}"
+        );
+        assert!(body.contains("Second"), "{body}");
+
+        // Footer: progress on row 28, status on row 29.
+        assert!(
+            rows[28].contains("0:00") && rows[28].contains("3:33"),
+            "progress: {:?}",
+            rows[28]
+        );
+        assert!(rows[28].contains('─') || rows[28].contains('━'));
+        assert!(
+            rows[29].contains("track 1 / 2") && rows[29].contains("vol 70%"),
+            "status: {:?}",
+            rows[29]
+        );
     }
 
     #[test]
-    fn narrow_terminals_drop_the_cover_pane_but_keep_the_queue() {
-        let app = App::new(Player::new(
+    fn narrow_terminals_drop_the_sidebar_but_keep_now_playing_and_queue() {
+        let mut app = App::new(Player::new(
             FakeBackend::new(),
             vec![track("Only Song", 90)],
             70,
         ));
+        press(&mut app, KeyCode::Char(' '));
         let screen = render_sized(&app, 50, 20);
-        assert!(screen.contains("Only Song"));
-        assert!(!screen.contains("▄▄▄"));
+        assert!(screen.contains("Only Song"), "{screen}");
+        assert!(screen.contains("Artist"), "compact now playing: {screen}");
+        assert!(!screen.contains('♪'), "no sidebar placeholder: {screen}");
     }
 
     #[test]
@@ -991,10 +1095,39 @@ mod tests {
         let mut app = App::new(Player::new(FakeBackend::new(), vec![track("Song", 90)], 70));
         press(&mut app, KeyCode::Char(' '));
         let token = app.player.token();
-        app.player.backend_mut().emit_error(token, "stream unavailable");
+        app.player
+            .backend_mut()
+            .emit_error(token, "stream unavailable");
         app.tick();
         let screen = render(&app);
-        assert!(screen.contains("stream unavailable — press r to retry"), "{screen}");
+        assert!(
+            screen.contains("stream unavailable — press r to retry"),
+            "{screen}"
+        );
+        assert!(screen.contains("! stream unavailable"), "{screen}");
+    }
+
+    #[test]
+    fn muted_volume_and_idle_state_are_informational() {
+        let mut app = App::new(Player::new(FakeBackend::new(), vec![track("Song", 90)], 70));
+        press(&mut app, KeyCode::Char('m'));
+        let screen = render(&app);
+        assert!(screen.contains("vol muted"), "{screen}");
+        assert!(screen.contains("Nothing playing"), "{screen}");
+        assert!(screen.contains("Idle"), "{screen}");
+    }
+
+    #[test]
+    fn help_overlay_lists_the_key_bindings() {
+        let mut app = App::new(Player::new(FakeBackend::new(), vec![track("Song", 90)], 70));
+        press(&mut app, KeyCode::Char('?'));
+        let screen = render(&app);
+        assert!(screen.contains("Key bindings"), "{screen}");
+        assert!(
+            screen.contains("space") && screen.contains("Play, pause"),
+            "{screen}"
+        );
+        assert!(screen.contains("Press ? or Esc to close"), "{screen}");
     }
 
     #[test]

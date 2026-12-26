@@ -11,7 +11,9 @@ use ytm_tui::lyrics::{LyricsProvider, LyricsQuery, Timing};
 
 /// Serves the given responses in order (one connection each) and returns the
 /// request lines it saw.
-fn serve(responses: Vec<(&'static str, &'static str)>) -> (String, thread::JoinHandle<Vec<String>>) {
+fn serve(
+    responses: Vec<(&'static str, &'static str)>,
+) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
@@ -56,7 +58,10 @@ fn lrclib_exact_match_uses_the_get_endpoint() {
         "200 OK",
         r#"{"duration":180,"instrumental":false,"syncedLyrics":"[00:01.00] hello","plainLyrics":"hello"}"#,
     )]);
-    let lyrics = Lrclib::with_base_url(url).fetch(&query(Some("Album"))).unwrap().unwrap();
+    let lyrics = Lrclib::with_base_url(url)
+        .fetch(&query(Some("Album")))
+        .unwrap()
+        .unwrap();
     assert_eq!(lyrics.timing, Timing::Line);
     assert_eq!(lyrics.lines[0].text, "hello");
 
@@ -72,18 +77,27 @@ fn lrclib_falls_back_to_search_when_get_misses() {
         ("404 Not Found", r#"{"message":"not found"}"#),
         ("200 OK", r#"[{"duration":181,"plainLyrics":"a\nb"}]"#),
     ]);
-    let lyrics = Lrclib::with_base_url(url).fetch(&query(Some("Album"))).unwrap().unwrap();
+    let lyrics = Lrclib::with_base_url(url)
+        .fetch(&query(Some("Album")))
+        .unwrap()
+        .unwrap();
     assert_eq!(lyrics.timing, Timing::Plain);
     assert_eq!(lyrics.lines.len(), 2);
 
     let seen = server.join().unwrap();
-    assert!(seen[1].starts_with("GET /api/search?track_name=Song"), "{seen:?}");
+    assert!(
+        seen[1].starts_with("GET /api/search?track_name=Song"),
+        "{seen:?}"
+    );
 }
 
 #[test]
 fn lrclib_reports_nothing_found_as_none() {
     let (url, server) = serve(vec![("200 OK", "[]"), ("200 OK", "[]")]);
-    assert_eq!(Lrclib::with_base_url(url).fetch(&query(None)).unwrap(), None);
+    assert_eq!(
+        Lrclib::with_base_url(url).fetch(&query(None)).unwrap(),
+        None
+    );
     server.join().unwrap();
 }
 

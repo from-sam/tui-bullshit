@@ -33,7 +33,11 @@ fn serve_once(status: &str, body: &'static str) -> (String, thread::JoinHandle<S
             if let Some(split) = text.find("\r\n\r\n") {
                 let length = text[..split]
                     .lines()
-                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
                     .unwrap_or(0);
                 if request.len() >= split + 4 + length {
                     break;
@@ -60,7 +64,10 @@ fn anonymous_search_posts_the_query_and_parses_tracks() {
         .unwrap();
 
     let request = server.join().unwrap();
-    assert!(request.starts_with("POST /search?prettyPrint=false"), "{request}");
+    assert!(
+        request.starts_with("POST /search?prettyPrint=false"),
+        "{request}"
+    );
     assert!(request.contains("\"query\":\"never gonna\""));
     assert!(request.contains("WEB_REMIX"));
     assert!(!request.to_ascii_lowercase().contains("authorization:"));
@@ -80,7 +87,10 @@ fn authenticated_search_signs_the_request() {
         .unwrap();
 
     let request = server.join().unwrap().to_ascii_lowercase();
-    assert!(request.contains("cookie: sapisid=secret; sid=abc"), "{request}");
+    assert!(
+        request.contains("cookie: sapisid=secret; sid=abc"),
+        "{request}"
+    );
     assert!(request.contains("authorization: sapisidhash "));
     assert!(request.contains("x-origin: https://music.youtube.com"));
 }
@@ -113,7 +123,10 @@ fn album_search_sends_the_filter_params_and_parses_albums() {
         .unwrap();
 
     let request = server.join().unwrap();
-    assert!(request.starts_with("POST /search?prettyPrint=false"), "{request}");
+    assert!(
+        request.starts_with("POST /search?prettyPrint=false"),
+        "{request}"
+    );
     assert!(request.contains("\"query\":\"abbey road\""));
     assert!(request.contains("\"params\":\"EgWKAQIYAWoMEA4QChADEAQQCRAF\""));
 
@@ -149,14 +162,20 @@ fn opening_an_album_browses_it_and_fills_in_the_album_artist() {
         .unwrap();
 
     let request = server.join().unwrap();
-    assert!(request.starts_with("POST /browse?prettyPrint=false"), "{request}");
+    assert!(
+        request.starts_with("POST /browse?prettyPrint=false"),
+        "{request}"
+    );
     assert!(request.contains("\"browseId\":\"MPREb_abc\""));
 
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].title, "Come Together");
     assert_eq!(tracks[0].artist, "The Beatles");
     assert_eq!(tracks[0].album.as_deref(), Some("Abbey Road"));
-    assert_eq!(tracks[0].duration, Some(std::time::Duration::from_secs(259)));
+    assert_eq!(
+        tracks[0].duration,
+        Some(std::time::Duration::from_secs(259))
+    );
 }
 
 const NEXT_BODY: &str = r#"{"contents":{"panel":{"contents":[{"playlistPanelVideoRenderer":{
@@ -176,7 +195,10 @@ fn details_posts_to_next_and_parses_metadata() {
         .unwrap();
 
     let request = server.join().unwrap();
-    assert!(request.starts_with("POST /next?prettyPrint=false"), "{request}");
+    assert!(
+        request.starts_with("POST /next?prettyPrint=false"),
+        "{request}"
+    );
     assert!(request.contains("\"videoId\":\"dQw4w9WgXcQ\""));
 
     assert_eq!(info.artist.as_deref(), Some("Rick Astley"));
